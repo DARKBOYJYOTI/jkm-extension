@@ -47,35 +47,21 @@ object YouTubeMusicClient {
     }
 
     /**
-     * Picks a fast, crisp thumbnail (~300–600 px) instead of multi-megabyte 1200+ px images
-     * so album art renders quickly in Search, Mini Player, Now Playing, and QS notifications.
+     * Picks the highest-resolution original thumbnail and upgrades tiny YouTube Music search
+     * thumbnails (e.g. w60-h60 / w120-h120) to full HD (w1080-h1080) for crisp album art.
      */
     private fun pickOptimalThumbnail(images: List<Image>?): String {
         if (images.isNullOrEmpty()) return ""
-        val valid = images.filter { !it.url.isNullOrBlank() }
-        if (valid.isEmpty()) return ""
-
-        val medium = valid
-            .filter { it.width in 240..640 }
-            .sortedByDescending { it.width }
-            .firstOrNull()
-        if (medium != null) return normalizeArtUrl(medium.url)
-
-        val smallestLarge = valid
-            .filter { it.width > 640 }
-            .sortedBy { it.width }
-            .firstOrNull()
-        if (smallestLarge != null) return normalizeArtUrl(smallestLarge.url)
-
-        return normalizeArtUrl(
-            valid.sortedByDescending { it.width * it.height }.first().url
-        )
+        val best = images
+            .filter { !it.url.isNullOrBlank() }
+            .maxByOrNull { it.width * it.height }
+            ?: return ""
+        return upgradeThumbnailUrl(best.url)
     }
 
-    private fun normalizeArtUrl(url: String): String {
-        // Resize oversized Googleusercontent thumbnails down to crisp 544x544 for fast loading.
+    private fun upgradeThumbnailUrl(url: String): String {
         return if (url.contains("googleusercontent.com") && url.contains("=w")) {
-            url.replace(Regex("=w\\d+-h\\d+[^&\\s]*"), "=w544-h544-l90-rj")
+            url.replace(Regex("=w\\d+-h\\d+[^&\\s]*"), "=w1080-h1080-l90-rj")
         } else {
             url
         }
