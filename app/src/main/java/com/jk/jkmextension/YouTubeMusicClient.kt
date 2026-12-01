@@ -18,7 +18,7 @@ object YouTubeMusicClient {
     @Volatile
     private var initialized = false
 
-    private val searchPool = Executors.newFixedThreadPool(2)
+    private val searchPool = Executors.newCachedThreadPool()
 
     data class TrackResult(
         val id: String,
@@ -96,21 +96,21 @@ object YouTubeMusicClient {
      * Searches both YouTube Music songs AND general YouTube videos/podcasts in parallel,
      * returning official songs first followed by unique videos/podcasts/mixes.
      */
-    fun searchSongs(query: String, limit: Int = 24): List<TrackResult> {
+    fun searchSongs(query: String, limit: Int = 16): List<TrackResult> {
         ensureInit()
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
 
         val ytService = ServiceList.YouTube
         val musicFuture = searchPool.submit(Callable {
-            runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS), "YouTube Music", 12)
+            runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS), "YouTube Music", 8)
         })
         val videoFuture = searchPool.submit(Callable {
-            runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), "YouTube", 12)
+            runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), "YouTube", 8)
         })
 
-        val musicItems = try { musicFuture.get(15, TimeUnit.SECONDS) } catch (_: Exception) { emptyList() }
-        val videoItems = try { videoFuture.get(15, TimeUnit.SECONDS) } catch (_: Exception) { emptyList() }
+        val musicItems = try { musicFuture.get(10, TimeUnit.SECONDS) } catch (_: Exception) { emptyList() }
+        val videoItems = try { videoFuture.get(10, TimeUnit.SECONDS) } catch (_: Exception) { emptyList() }
 
         val merged = ArrayList<TrackResult>(limit)
         val seenKeys = HashSet<String>()
