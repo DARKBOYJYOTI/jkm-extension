@@ -9,11 +9,16 @@ import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 object YouTubeMusicClient {
 
     @Volatile
     private var initialized = false
+
+    private val searchPool = Executors.newFixedThreadPool(2)
 
     data class TrackResult(
         val id: String,
@@ -46,43 +51,85 @@ object YouTubeMusicClient {
         }
     }
 
+    private fun extractVideoId(url: String): String? {
+        val vParam = Regex("[?&]v=([A-Za-z0-9_-]{11})").find(url)?.groupValues?.getOrNull(1)
+        if (!vParam.isNullOrBlank()) return vParam
+        val shortMatch = Regex("youtu\\.be/([A-Za-z0-9_-]{11})").find(url)?.groupValues?.getOrNull(1)
+        return shortMatch?.takeIf { it.isNotBlank() }
+    }
+
+    private fun resolutionRank(level: Image.ResolutionLevel?): Int = when (level) {
+        Image.ResolutionLevel.HIGH -> 3
+        Image.ResolutionLevel.MEDIUM -> 2
+        Image.ResolutionLevel.LOW -> 1
+        else -> 0
+    }
+
     /**
-     * Picks the highest-resolution original thumbnail and upgrades tiny YouTube Music search
-     * thumbnails (e.g. w60-h60 / w120-h120) to full HD (w1080-h1080) for crisp album art.
+     * Picks the most reliable high-quality thumbnail (handling NewPipeExtractor's WIDTH_UNKNOWN = -1)
+     * and falls back to YouTube's guaranteed hqdefault thumbnail if the extractor returned none.
      */
-    private fun pickOptimalThumbnail(images: List<Image>?): String {
-        if (images.isNullOrEmpty()) return ""
-        val best = images
-            .filter { !it.url.isNullOrBlank() }
-            .maxByOrNull { it.width * it.height }
-            ?: return ""
-        return upgradeThumbnailUrl(best.url)
+    private fun pickOptimalThumbnail(images: List<Image>?, trackUrl: String): String {
+        val valid = images?.filter { !it.url.isNullOrBlank() }.orEmpty()
+        if (valid.isNotEmpty()) {
+            val best = valid.sortedWith(
+                compareByDescending<Image> {
+                    if (it.width > 0 && it.height > 0) it.width * it.height else 0
+                }.thenByDescending { resolutionRank(it.estimatedResolutionLevel) }
+            ).first()
+            return upgradeThumbnailUrl(best.url)
+        }
+        val vid = extractVideoId(trackUrl)
+        return if (!vid.isNullOrBlank()) "https://i.ytimg.com/vi/$vid/hqdefault.jpg" else ""
     }
 
     private fun upgradeThumbnailUrl(url: String): String {
+        // 544x544 is YouTube Music's guaranteed crisp cover size (never 404s like w1080 on older tracks).
         return if (url.contains("googleusercontent.com") && url.contains("=w")) {
-            url.replace(Regex("=w\\d+-h\\d+[^&\\s]*"), "=w1080-h1080-l90-rj")
+            url.replace(Regex("=w\\d+-h\\d+[^&\\s]*"), "=w544-h544-l90-rj")
         } else {
             url
         }
     }
 
-    fun searchSongs(query: String, limit: Int = 20): List<TrackResult> {
+    /**
+     * Searches both YouTube Music songs AND general YouTube videos/podcasts in parallel,
+     * returning official songs first followed by unique videos/podcasts/mixes.
+     */
+    fun searchSongs(query: String, limit: Int = 24): List<TrackResult> {
         ensureInit()
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
 
         val ytService = ServiceList.YouTube
-        val musicItems = runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS), limit)
-        if (musicItems.isNotEmpty()) return musicItems
+        val musicFuture = searchPool.submit(Callable {
+            runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS), "YouTube Music", 12)
+        })
+        val videoFuture = searchPool.submit(Callable {
+            runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), "YouTube", 12)
+        })
 
-        return runSearch(ytService, trimmed, emptyList(), limit)
+        val musicItems = try { musicFuture.get(15, TimeUnit.SECONDS) } catch (_: Exception) { emptyList() }
+        val videoItems = try { videoFuture.get(15, TimeUnit.SECONDS) } catch (_: Exception) { emptyList() }
+
+        val merged = ArrayList<TrackResult>(limit)
+        val seenKeys = HashSet<String>()
+
+        for (item in musicItems + videoItems) {
+            val dedupKey = extractVideoId(item.id) ?: item.id
+            if (seenKeys.add(dedupKey)) {
+                merged.add(item)
+                if (merged.size >= limit) break
+            }
+        }
+        return merged
     }
 
     private fun runSearch(
         service: org.schabi.newpipe.extractor.StreamingService,
         query: String,
         contentFilters: List<String>,
+        albumLabel: String,
         limit: Int
     ): List<TrackResult> {
         return try {
@@ -102,9 +149,9 @@ object YouTubeMusicClient {
                         id = url,
                         title = title,
                         artist = artist,
-                        album = "Online",
+                        album = albumLabel,
                         durationMs = durationMs,
-                        artworkUrl = pickOptimalThumbnail(item.thumbnails)
+                        artworkUrl = pickOptimalThumbnail(item.thumbnails, url)
                     )
                 )
                 if (results.size >= limit) break
@@ -123,7 +170,6 @@ object YouTubeMusicClient {
             "https://music.youtube.com/watch?v=$trackUrlOrId"
         }
 
-        // Retry once on transient extraction/network failures so first-play clicks succeed reliably.
         var lastException: Exception? = null
         for (attempt in 0..1) {
             try {
@@ -144,8 +190,6 @@ object YouTubeMusicClient {
                 val primaryUrl = primary.content?.trim().orEmpty()
                 if (primaryUrl.isBlank()) return null
 
-                // Pick a different-format fallback stream (e.g., WebM/Opus if primary is M4A)
-                // so the host player can recover automatically if one CDN stream returns 403.
                 val fallbackUrl = ranked
                     .firstOrNull { it.content != primaryUrl && it.format?.suffix != primary.format?.suffix }
                     ?.content?.trim()?.takeIf { it.isNotBlank() }
@@ -157,7 +201,7 @@ object YouTubeMusicClient {
                     fallbackUrl = fallbackUrl,
                     userAgent = OkHttpDownloader.USER_AGENT,
                     durationMs = durationMs,
-                    artworkUrl = pickOptimalThumbnail(info.thumbnails)
+                    artworkUrl = pickOptimalThumbnail(info.thumbnails, url)
                 )
             } catch (e: Exception) {
                 lastException = e
