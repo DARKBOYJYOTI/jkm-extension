@@ -5,6 +5,7 @@ import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
+import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
@@ -25,9 +26,15 @@ object YouTubeMusicClient {
 
     data class ResolvedAudio(
         val streamUrl: String,
+        val fallbackUrl: String?,
+        val userAgent: String,
         val durationMs: Long,
         val artworkUrl: String
     )
+
+    fun warmUp() {
+        ensureInit()
+    }
 
     private fun ensureInit() {
         if (initialized) return
@@ -39,13 +46,39 @@ object YouTubeMusicClient {
         }
     }
 
-    private fun pickBestThumbnail(images: List<Image>?): String {
+    /**
+     * Picks a fast, crisp thumbnail (~300–600 px) instead of multi-megabyte 1200+ px images
+     * so album art renders quickly in Search, Mini Player, Now Playing, and QS notifications.
+     */
+    private fun pickOptimalThumbnail(images: List<Image>?): String {
         if (images.isNullOrEmpty()) return ""
-        return images
-            .sortedByDescending { it.width * it.height }
-            .firstOrNull { !it.url.isNullOrBlank() }
-            ?.url
-            .orEmpty()
+        val valid = images.filter { !it.url.isNullOrBlank() }
+        if (valid.isEmpty()) return ""
+
+        val medium = valid
+            .filter { it.width in 240..640 }
+            .sortedByDescending { it.width }
+            .firstOrNull()
+        if (medium != null) return normalizeArtUrl(medium.url)
+
+        val smallestLarge = valid
+            .filter { it.width > 640 }
+            .sortedBy { it.width }
+            .firstOrNull()
+        if (smallestLarge != null) return normalizeArtUrl(smallestLarge.url)
+
+        return normalizeArtUrl(
+            valid.sortedByDescending { it.width * it.height }.first().url
+        )
+    }
+
+    private fun normalizeArtUrl(url: String): String {
+        // Resize oversized Googleusercontent thumbnails down to crisp 544x544 for fast loading.
+        return if (url.contains("googleusercontent.com") && url.contains("=w")) {
+            url.replace(Regex("=w\\d+-h\\d+[^&\\s]*"), "=w544-h544-l90-rj")
+        } else {
+            url
+        }
     }
 
     fun searchSongs(query: String, limit: Int = 20): List<TrackResult> {
@@ -57,7 +90,6 @@ object YouTubeMusicClient {
         val musicItems = runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS), limit)
         if (musicItems.isNotEmpty()) return musicItems
 
-        // Fallback to general search if music_songs filter returned nothing.
         return runSearch(ytService, trimmed, emptyList(), limit)
     }
 
@@ -86,7 +118,7 @@ object YouTubeMusicClient {
                         artist = artist,
                         album = "Online",
                         durationMs = durationMs,
-                        artworkUrl = pickBestThumbnail(item.thumbnails)
+                        artworkUrl = pickOptimalThumbnail(item.thumbnails)
                     )
                 )
                 if (results.size >= limit) break
@@ -105,29 +137,50 @@ object YouTubeMusicClient {
             "https://music.youtube.com/watch?v=$trackUrlOrId"
         }
 
-        val info = StreamInfo.getInfo(ServiceList.YouTube, url)
-        val progressiveAudio = info.audioStreams
-            .filter { !it.content.isNullOrBlank() && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+        // Retry once on transient extraction/network failures so first-play clicks succeed reliably.
+        var lastException: Exception? = null
+        for (attempt in 0..1) {
+            try {
+                val info = StreamInfo.getInfo(ServiceList.YouTube, url)
+                val progressiveAudio = info.audioStreams
+                    .filter { !it.content.isNullOrBlank() && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
 
-        // Prefer highest-bitrate M4A/MP4A or WebM/Opus progressive HTTP audio stream.
-        val chosen = progressiveAudio
-            .sortedWith(
-                compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> {
-                    it.format?.suffix.equals("m4a", ignoreCase = true)
-                }.thenByDescending { it.averageBitrate }
-            )
-            .firstOrNull()
-            ?: info.audioStreams.firstOrNull { !it.content.isNullOrBlank() }
-            ?: return null
+                val ranked = progressiveAudio.sortedWith(
+                    compareByDescending<AudioStream> {
+                        it.format?.suffix.equals("m4a", ignoreCase = true)
+                    }.thenByDescending { it.averageBitrate }
+                )
 
-        val streamUrl = chosen.content?.trim().orEmpty()
-        if (streamUrl.isBlank()) return null
+                val primary = ranked.firstOrNull()
+                    ?: info.audioStreams.firstOrNull { !it.content.isNullOrBlank() }
+                    ?: return null
 
-        val durationMs = if (info.duration > 0L) info.duration * 1000L else 0L
-        return ResolvedAudio(
-            streamUrl = streamUrl,
-            durationMs = durationMs,
-            artworkUrl = pickBestThumbnail(info.thumbnails)
-        )
+                val primaryUrl = primary.content?.trim().orEmpty()
+                if (primaryUrl.isBlank()) return null
+
+                // Pick a different-format fallback stream (e.g., WebM/Opus if primary is M4A)
+                // so the host player can recover automatically if one CDN stream returns 403.
+                val fallbackUrl = ranked
+                    .firstOrNull { it.content != primaryUrl && it.format?.suffix != primary.format?.suffix }
+                    ?.content?.trim()?.takeIf { it.isNotBlank() }
+                    ?: ranked.firstOrNull { it.content != primaryUrl }?.content?.trim()?.takeIf { it.isNotBlank() }
+
+                val durationMs = if (info.duration > 0L) info.duration * 1000L else 0L
+                return ResolvedAudio(
+                    streamUrl = primaryUrl,
+                    fallbackUrl = fallbackUrl,
+                    userAgent = OkHttpDownloader.USER_AGENT,
+                    durationMs = durationMs,
+                    artworkUrl = pickOptimalThumbnail(info.thumbnails)
+                )
+            } catch (e: Exception) {
+                lastException = e
+                if (attempt == 0) {
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) {}
+                }
+            }
+        }
+        if (lastException != null) throw lastException
+        return null
     }
 }

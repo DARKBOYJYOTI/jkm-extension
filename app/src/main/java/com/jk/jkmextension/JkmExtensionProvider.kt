@@ -13,7 +13,13 @@ import org.json.JSONObject
  */
 class JkmExtensionProvider : ContentProvider() {
 
-    override fun onCreate(): Boolean = true
+    override fun onCreate(): Boolean {
+        // Pre-warm NewPipeExtractor off the main thread so the first search/play is fast.
+        Thread {
+            try { YouTubeMusicClient.warmUp() } catch (_: Exception) {}
+        }.start()
+        return true
+    }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val result = Bundle()
@@ -61,6 +67,8 @@ class JkmExtensionProvider : ContentProvider() {
                     val resolved = YouTubeMusicClient.resolveAudioStream(trackId)
                     if (resolved != null) {
                         result.putString("stream_url", resolved.streamUrl)
+                        resolved.fallbackUrl?.let { result.putString("fallback_url", it) }
+                        result.putString("user_agent", resolved.userAgent)
                         result.putLong("duration_ms", resolved.durationMs)
                         result.putString("artwork_url", resolved.artworkUrl)
                     } else {
