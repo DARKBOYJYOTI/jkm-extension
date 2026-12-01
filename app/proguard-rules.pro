@@ -1,0 +1,14 @@
+# NewPipeExtractor & Rhino JS engine
+-keep class org.schabi.newpipe.extractor.** { *; }
+-keep class org.mozilla.javascript.** { *; }
+-dontwarn org.schabi.newpipe.extractor.**
+-dontwarn org.mozilla.javascript.**
+-dontwarn org.mozilla.classfile.**
+-dontwarn com.grack.nanojson.**
+-dontwarn org.jsoup.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn javax.naming.**
+-dontwarn java.lang.invoke.**
+-keepattributes Signature, InnerClasses, EnclosingMethod, *Annotation*

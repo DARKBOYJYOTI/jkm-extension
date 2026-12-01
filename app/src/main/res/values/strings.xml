@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">JKM Extension</string>
+    <string name="extension_description">External online music source provider for JK Music</string>
+</resources>

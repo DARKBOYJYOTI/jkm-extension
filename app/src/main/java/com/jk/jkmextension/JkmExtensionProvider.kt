@@ -1,0 +1,92 @@
+package com.jk.jkmextension
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.database.Cursor
+import android.net.Uri
+import android.os.Bundle
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Implements JK Music Extension API v1 (`info`, `search`, `resolve`).
+ */
+class JkmExtensionProvider : ContentProvider() {
+
+    override fun onCreate(): Boolean = true
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+        val result = Bundle()
+        when (method) {
+            "info" -> {
+                result.putString("id", BuildConfig.APPLICATION_ID)
+                result.putString("name", "JKM Extension")
+                result.putString("version", BuildConfig.VERSION_NAME)
+                result.putString("description", "Online music source extension for JK Music")
+                result.putBoolean("supports_search", true)
+                result.putBoolean("supports_home", false)
+            }
+            "search" -> {
+                val query = arg?.trim().orEmpty()
+                if (query.isBlank()) {
+                    result.putString("tracks_json", "[]")
+                    return result
+                }
+                try {
+                    val tracks = YouTubeMusicClient.searchSongs(query)
+                    val arr = JSONArray()
+                    for (t in tracks) {
+                        val obj = JSONObject()
+                        obj.put("id", t.id)
+                        obj.put("title", t.title)
+                        obj.put("artist", t.artist)
+                        obj.put("album", t.album)
+                        obj.put("durationMs", t.durationMs)
+                        obj.put("artworkUrl", t.artworkUrl)
+                        arr.put(obj)
+                    }
+                    result.putString("tracks_json", arr.toString())
+                } catch (e: Exception) {
+                    result.putString("tracks_json", "[]")
+                    result.putString("error", e.message ?: "Search failed")
+                }
+            }
+            "resolve" -> {
+                val trackId = arg?.trim().orEmpty()
+                if (trackId.isBlank()) {
+                    result.putString("error", "Missing track identifier")
+                    return result
+                }
+                try {
+                    val resolved = YouTubeMusicClient.resolveAudioStream(trackId)
+                    if (resolved != null) {
+                        result.putString("stream_url", resolved.streamUrl)
+                        result.putLong("duration_ms", resolved.durationMs)
+                        result.putString("artwork_url", resolved.artworkUrl)
+                    } else {
+                        result.putString("error", "No playable audio stream found")
+                    }
+                } catch (e: Exception) {
+                    result.putString("error", e.message ?: "Stream resolution failed")
+                }
+            }
+            else -> {
+                result.putString("error", "Unsupported method: $method")
+            }
+        }
+        return result
+    }
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?
+    ): Cursor? = null
+
+    override fun getType(uri: Uri): String? = null
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+}

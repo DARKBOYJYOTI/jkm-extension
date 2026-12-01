@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <queries>
+        <package android:name="com.jk.mediaplayer" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@drawable/ic_extension_logo"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Discovery marker service queried by JK Media Player -->
+        <service
+            android:name=".JkmExtensionService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.jk.mediaplayer.MUSIC_EXTENSION" />
+            </intent-filter>
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.authority"
+                android:value="com.jk.jkmextension.provider" />
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.name"
+                android:value="JKM Extension" />
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.description"
+                android:value="@string/extension_description" />
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.api_version"
+                android:value="1" />
+        </service>
+
+        <!-- Exported IPC ContentProvider implementing JK Music Extension API v1 -->
+        <provider
+            android:name=".JkmExtensionProvider"
+            android:authorities="com.jk.jkmextension.provider"
+            android:exported="true" />
+    </application>
+</manifest>
