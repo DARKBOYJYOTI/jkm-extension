@@ -38,9 +38,9 @@ Keeping online stream extraction in a separate repository and APK keeps the core
 See the [Wiki](https://github.com/DARKBOYJYOTI/jkm-extension/wiki) for full documentation:
 
 - [Home](https://github.com/DARKBOYJYOTI/jkm-extension/wiki)
-- [Extension API v1 Specification](https://github.com/DARKBOYJYOTI/jkm-extension/wiki/Extension-API-Spec)
-- [Installation & Usage Guide](https://github.com/DARKBOYJYOTI/jkm-extension/wiki/Installation-and-Usage)
-- [Troubleshooting](https://github.com/DARKBOYJYOTI/jkm-extension/wiki/Troubleshooting)
+- [Extension API v1 Specification](docs/Extension-API-Spec.md)
+- [Installation & Usage Guide](docs/Installation-and-Usage.md)
+- [Troubleshooting](docs/Troubleshooting.md)
 
 ## Build from Source
 
