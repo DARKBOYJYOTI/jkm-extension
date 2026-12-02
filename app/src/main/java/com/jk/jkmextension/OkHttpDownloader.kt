@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit
 
 class OkHttpDownloader private constructor() : Downloader() {
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    val httpClient: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(Dispatcher().apply {
             maxRequests = 32
             maxRequestsPerHost = 12
@@ -50,7 +50,7 @@ class OkHttpDownloader private constructor() : Downloader() {
             }
         }
 
-        client.newCall(reqBuilder.build()).execute().use { response ->
+        httpClient.newCall(reqBuilder.build()).execute().use { response ->
             if (response.code == 429) {
                 throw ReCaptchaException("reCaptcha Challenge requested", url)
             }

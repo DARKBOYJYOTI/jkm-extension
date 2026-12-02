@@ -1,14 +1,20 @@
 package com.jk.jkmextension
 
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -185,32 +191,193 @@ object YouTubeMusicClient {
 
                 val primary = ranked.firstOrNull()
                     ?: info.audioStreams.firstOrNull { !it.content.isNullOrBlank() }
-                    ?: return null
 
-                val primaryUrl = primary.content?.trim().orEmpty()
-                if (primaryUrl.isBlank()) return null
+                val primaryUrl = primary?.content?.trim().orEmpty()
+                if (primaryUrl.isNotBlank()) {
+                    val fallbackUrl = ranked
+                        .firstOrNull { it.content != primaryUrl && it.format?.suffix != primary?.format?.suffix }
+                        ?.content?.trim()?.takeIf { it.isNotBlank() }
+                        ?: ranked.firstOrNull { it.content != primaryUrl }?.content?.trim()?.takeIf { it.isNotBlank() }
 
-                val fallbackUrl = ranked
-                    .firstOrNull { it.content != primaryUrl && it.format?.suffix != primary.format?.suffix }
-                    ?.content?.trim()?.takeIf { it.isNotBlank() }
-                    ?: ranked.firstOrNull { it.content != primaryUrl }?.content?.trim()?.takeIf { it.isNotBlank() }
-
-                val durationMs = if (info.duration > 0L) info.duration * 1000L else 0L
-                return ResolvedAudio(
-                    streamUrl = primaryUrl,
-                    fallbackUrl = fallbackUrl,
-                    userAgent = OkHttpDownloader.USER_AGENT,
-                    durationMs = durationMs,
-                    artworkUrl = pickOptimalThumbnail(info.thumbnails, url)
-                )
+                    val durationMs = if (info.duration > 0L) info.duration * 1000L else 0L
+                    return ResolvedAudio(
+                        streamUrl = primaryUrl,
+                        fallbackUrl = fallbackUrl,
+                        userAgent = OkHttpDownloader.USER_AGENT,
+                        durationMs = durationMs,
+                        artworkUrl = pickOptimalThumbnail(info.thumbnails, url)
+                    )
+                }
+                break
             } catch (e: Exception) {
                 lastException = e
+                val msg = e.message.orEmpty()
+                val isUnplayable = e is ContentNotAvailableException ||
+                    msg.contains("UNPLAYABLE", ignoreCase = true) ||
+                    msg.contains("not available", ignoreCase = true)
+                if (isUnplayable) {
+                    // Don't waste ~1s retrying the same VISIONOS/ANDROID_VR client on Made-for-Kids
+                    // or client-restricted tracks; jump straight to the IOS/ANDROID Innertube fallback.
+                    break
+                }
                 if (attempt == 0) {
                     try { Thread.sleep(250L) } catch (_: InterruptedException) {}
                 }
             }
         }
+
+        // Fallback for Made-for-Kids / client-restricted tracks where NewPipeExtractor's default
+        // VISIONOS/ANDROID_VR clients return UNPLAYABLE ("This video is not available").
+        val videoId = extractVideoId(url)
+        if (!videoId.isNullOrBlank()) {
+            val fallbackResolved = resolveViaInnertubeFallback(videoId)
+            if (fallbackResolved != null) return fallbackResolved
+        }
+
         if (lastException != null) throw lastException
+        return null
+    }
+
+    private data class InnertubeClientConfig(
+        val clientName: String,
+        val clientVersion: String,
+        val userAgent: String,
+        val extraFields: Map<String, Any>
+    )
+
+    private data class InnertubeAudioFormat(
+        val url: String,
+        val isMp4: Boolean,
+        val bitrate: Int,
+        val approxDurationMs: Long
+    )
+
+    private val fallbackClients = listOf(
+        InnertubeClientConfig(
+            clientName = "IOS",
+            clientVersion = "20.10.4",
+            userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            extraFields = mapOf(
+                "deviceMake" to "Apple",
+                "deviceModel" to "iPhone16,2",
+                "osName" to "iPhone",
+                "osVersion" to "18.3.2.22D82"
+            )
+        ),
+        InnertubeClientConfig(
+            clientName = "ANDROID",
+            clientVersion = "20.10.38",
+            userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            extraFields = mapOf(
+                "osName" to "Android",
+                "osVersion" to "14",
+                "androidSdkVersion" to 34
+            )
+        )
+    )
+
+    private fun resolveViaInnertubeFallback(videoId: String): ResolvedAudio? {
+        val locale = Locale.getDefault()
+        val hl = locale.language.ifBlank { "en" }
+        val gl = locale.country.ifBlank { "US" }
+        val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+        for (cfg in fallbackClients) {
+            try {
+                val clientObj = JSONObject().apply {
+                    put("clientName", cfg.clientName)
+                    put("clientVersion", cfg.clientVersion)
+                    put("hl", hl)
+                    put("gl", gl)
+                    for ((k, v) in cfg.extraFields) put(k, v)
+                }
+                val payload = JSONObject().apply {
+                    put("videoId", videoId)
+                    put("context", JSONObject().put("client", clientObj))
+                }.toString()
+
+                val request = Request.Builder()
+                    .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                    .post(payload.toRequestBody(jsonMediaType))
+                    .header("User-Agent", cfg.userAgent)
+                    .header("Accept-Language", "$hl-$gl,$hl;q=0.9")
+                    .build()
+
+                OkHttpDownloader.instance.httpClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (bodyStr.isBlank()) return@use
+
+                    val root = JSONObject(bodyStr)
+                    val status = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+                    if (!status.equals("OK", ignoreCase = true)) return@use
+
+                    val adaptive = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+                        ?: return@use
+
+                    val audioFormats = mutableListOf<InnertubeAudioFormat>()
+                    for (i in 0 until adaptive.length()) {
+                        val fmt = adaptive.optJSONObject(i) ?: continue
+                        val mime = fmt.optString("mimeType").orEmpty()
+                        if (!mime.startsWith("audio/", ignoreCase = true)) continue
+                        val streamUrl = fmt.optString("url").trim()
+                        if (streamUrl.isBlank()) continue
+                        audioFormats.add(
+                            InnertubeAudioFormat(
+                                url = streamUrl,
+                                isMp4 = mime.contains("mp4", ignoreCase = true),
+                                bitrate = fmt.optInt("bitrate", fmt.optInt("averageBitrate", 0)),
+                                approxDurationMs = fmt.optString("approxDurationMs").toLongOrNull() ?: 0L
+                            )
+                        )
+                    }
+                    if (audioFormats.isEmpty()) return@use
+
+                    val ranked = audioFormats.sortedWith(
+                        compareByDescending<InnertubeAudioFormat> { it.isMp4 }
+                            .thenByDescending { it.bitrate }
+                    )
+                    val primary = ranked.first()
+                    val fallback = ranked.firstOrNull { it.url != primary.url && it.isMp4 != primary.isMp4 }
+                        ?: ranked.firstOrNull { it.url != primary.url }
+
+                    val videoDetails = root.optJSONObject("videoDetails")
+                    val lengthSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull() ?: 0L
+                    val durationMs = if (lengthSec > 0L) lengthSec * 1000L else primary.approxDurationMs
+
+                    var bestThumb = ""
+                    var bestArea = -1
+                    val thumbs = videoDetails?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                    if (thumbs != null) {
+                        for (i in 0 until thumbs.length()) {
+                            val t = thumbs.optJSONObject(i) ?: continue
+                            val tUrl = t.optString("url").trim()
+                            if (tUrl.isBlank()) continue
+                            val area = t.optInt("width", 0) * t.optInt("height", 0)
+                            if (area >= bestArea) {
+                                bestArea = area
+                                bestThumb = tUrl
+                            }
+                        }
+                    }
+                    val artworkUrl = if (bestThumb.isNotBlank()) {
+                        upgradeThumbnailUrl(bestThumb)
+                    } else {
+                        "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                    }
+
+                    return ResolvedAudio(
+                        streamUrl = primary.url,
+                        fallbackUrl = fallback?.url,
+                        userAgent = cfg.userAgent,
+                        durationMs = durationMs,
+                        artworkUrl = artworkUrl
+                    )
+                }
+            } catch (_: Exception) {
+                // Try next Innertube fallback client
+            }
+        }
         return null
     }
 }
