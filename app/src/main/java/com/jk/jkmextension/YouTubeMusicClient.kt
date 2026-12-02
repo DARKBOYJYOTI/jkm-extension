@@ -294,8 +294,11 @@ object YouTubeMusicClient {
     )
 
     /**
-     * Validates a candidate CDN URL with a lightweight 2-byte Range probe so 403/PO-token-gated
-     * streams are rejected immediately and the resolver rotates to the next healthy client.
+     * Validates a candidate CDN URL with a plain GET (no Range header, matching LibVLC's
+     * initial HTTP request) and immediately closes after headers. YouTube's CDN often allows
+     * `Range: bytes=0-1` (206) on PO-token-gated IOS/ANDROID URLs while returning 403 to a
+     * normal GET — so probing without Range catches those 403s accurately and rotates to
+     * IOS_PRODUCER.
      */
     private fun probeStreamPlayable(url: String, userAgent: String): Boolean {
         return try {
@@ -303,7 +306,6 @@ object YouTubeMusicClient {
                 .url(url)
                 .get()
                 .header("User-Agent", userAgent)
-                .header("Range", "bytes=0-1")
                 .build()
             OkHttpDownloader.instance.httpClient.newCall(probeReq).execute().use { resp ->
                 resp.code == 200 || resp.code == 206
