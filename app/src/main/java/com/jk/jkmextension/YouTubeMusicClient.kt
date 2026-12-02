@@ -24,6 +24,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import org.json.JSONArray
@@ -53,10 +54,14 @@ object YouTubeMusicClient {
                 maxRequests = 32
                 maxRequestsPerHost = 12
             })
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
-            .callTimeout(20, TimeUnit.SECONDS)
+            // Evict idle sockets after 25s (before home WiFi NAT / MIUI power-save silently
+            // blackholes idle HTTP/2 connections during a 3-minute song).
+            .connectionPool(ConnectionPool(5, 25, TimeUnit.SECONDS))
+            .pingInterval(20, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -79,9 +84,9 @@ object YouTubeMusicClient {
                 deflate(0.8f)
             }
             install(HttpTimeout) {
-                requestTimeoutMillis = 20_000
-                connectTimeoutMillis = 10_000
-                socketTimeoutMillis = 15_000
+                requestTimeoutMillis = 9_000
+                connectTimeoutMillis = 5_000
+                socketTimeoutMillis = 6_000
             }
             expectSuccess = false
         }
@@ -262,8 +267,8 @@ object YouTubeMusicClient {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
 
-        return runBlocking {
-            withTimeoutOrNull(12_000L) {
+        val result = runBlocking {
+            withTimeoutOrNull(11_000L) {
                 coroutineScope {
                     val songsDeferred = async(Dispatchers.IO) {
                         searchWebRemix(trimmed, FILTER_SONGS, "YouTube Music", isMusicUrl = true, limit = 10)
@@ -286,7 +291,12 @@ object YouTubeMusicClient {
                     merged
                 }
             }
-        } ?: emptyList()
+        }
+        if (result == null) {
+            okHttpClient.connectionPool.evictAll()
+            return emptyList()
+        }
+        return result
     }
 
     private suspend fun searchWebRemix(
@@ -437,15 +447,32 @@ object YouTubeMusicClient {
             allowProgressive = true
         )
 
-        val stream = runBlocking {
-            withTimeoutOrNull(13_000L) {
+        var stream = runBlocking {
+            withTimeoutOrNull(10_000L) {
                 innerTubeExtractor.extract(
                     videoId = videoId,
                     hints = hints,
                     audioQuality = AudioQuality.HIGH
                 )
             }
-        } ?: return null
+        }
+        if (stream == null) {
+            // Evict any stale/blackholed HTTP/2 sockets from the pool and retry once on a fresh TCP socket.
+            okHttpClient.connectionPool.evictAll()
+            stream = runBlocking {
+                withTimeoutOrNull(10_000L) {
+                    innerTubeExtractor.extract(
+                        videoId = videoId,
+                        hints = hints,
+                        audioQuality = AudioQuality.HIGH
+                    )
+                }
+            }
+        }
+        if (stream == null) {
+            okHttpClient.connectionPool.evictAll()
+            return null
+        }
 
         val primaryUrl = stream.audioUrl.trim()
         if (primaryUrl.isBlank()) return null
