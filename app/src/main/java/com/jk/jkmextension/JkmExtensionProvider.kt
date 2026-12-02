@@ -43,7 +43,12 @@ class JkmExtensionProvider : ContentProvider() {
                 result.putString("id", BuildConfig.APPLICATION_ID)
                 result.putString("name", "JKM Extension")
                 result.putString("version", BuildConfig.VERSION_NAME)
+                result.putInt("version_code", BuildConfig.VERSION_CODE)
                 result.putString("description", "Online music source extension for JK Music")
+                result.putString(
+                    "update_url",
+                    "https://raw.githubusercontent.com/DARKBOYJYOTI/jkm-extension/main/update.json"
+                )
                 result.putBoolean("supports_search", true)
                 result.putBoolean("supports_related", true)
                 result.putBoolean("supports_home", true)

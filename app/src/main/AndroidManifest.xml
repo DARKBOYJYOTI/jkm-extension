@@ -29,6 +29,9 @@
             <meta-data
                 android:name="com.jk.mediaplayer.extension.api_version"
                 android:value="1" />
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.update_url"
+                android:value="https://raw.githubusercontent.com/DARKBOYJYOTI/jkm-extension/main/update.json" />
         </service>
 
         <!-- Exported IPC ContentProvider implementing JK Music Extension API v1 -->
