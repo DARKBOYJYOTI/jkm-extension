@@ -46,7 +46,23 @@ class JkmExtensionProvider : ContentProvider() {
                 result.putString("description", "Online music source extension for JK Music")
                 result.putBoolean("supports_search", true)
                 result.putBoolean("supports_related", true)
-                result.putBoolean("supports_home", false)
+                result.putBoolean("supports_home", true)
+            }
+            "home_mix" -> {
+                val seedIds = extras?.getStringArrayList("seed_ids").orEmpty()
+                val seedQueries = extras?.getStringArrayList("seed_queries").orEmpty()
+                val refreshNonce = extras?.getInt("refresh_nonce", 0) ?: 0
+                try {
+                    val tracks = YouTubeMusicClient.getHomeMix(
+                        seedIds = seedIds,
+                        seedQueries = seedQueries,
+                        refreshNonce = refreshNonce
+                    )
+                    result.putString("tracks_json", serializeTracks(tracks))
+                } catch (e: Exception) {
+                    result.putString("tracks_json", "[]")
+                    result.putString("error", e.message ?: "Home mix failed")
+                }
             }
             "search" -> {
                 val query = arg?.trim().orEmpty()

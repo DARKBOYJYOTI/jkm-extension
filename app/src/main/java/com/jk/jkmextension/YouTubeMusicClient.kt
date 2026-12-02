@@ -263,7 +263,7 @@ object YouTubeMusicClient {
      * Searches YouTube Music songs AND YouTube videos/podcasts in parallel via Metrolist's
      * InnerTubeX WEB_REMIX API, deduplicated by video ID.
      */
-    fun searchSongs(query: String, limit: Int = 18): List<TrackResult> {
+    fun searchSongs(query: String, limit: Int = 26): List<TrackResult> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
 
@@ -271,10 +271,10 @@ object YouTubeMusicClient {
             withTimeoutOrNull(11_000L) {
                 coroutineScope {
                     val songsDeferred = async(Dispatchers.IO) {
-                        searchWebRemix(trimmed, FILTER_SONGS, "YouTube Music", isMusicUrl = true, limit = 10)
+                        searchWebRemix(trimmed, FILTER_SONGS, "YouTube Music", isMusicUrl = true, limit = 16)
                     }
                     val videosDeferred = async(Dispatchers.IO) {
-                        searchWebRemix(trimmed, FILTER_VIDEOS, "YouTube", isMusicUrl = false, limit = 8)
+                        searchWebRemix(trimmed, FILTER_VIDEOS, "YouTube", isMusicUrl = false, limit = 10)
                     }
                     val songs = songsDeferred.await()
                     val videos = videosDeferred.await()
@@ -372,63 +372,203 @@ object YouTubeMusicClient {
     }
 
     /**
+     * Builds a personalized, Metrolist-style Online Mix for the Home shelf:
+     * 1. Pulls parallel YouTube Music radio mixes (`RDAMVM<id>`) from rotated recently-played seeds.
+     * 2. Expands with top local taste queries (favorite artists) if online history is sparse.
+     * 3. Falls back to live `FEmusic_home` Quick Picks for fresh installs, shuffled by [refreshNonce].
+     */
+    fun getHomeMix(
+        seedIds: List<String>,
+        seedQueries: List<String>,
+        refreshNonce: Int = 0,
+        limit: Int = 20
+    ): List<TrackResult> {
+        val rng = java.util.Random(if (refreshNonce != 0) refreshNonce.toLong() else System.currentTimeMillis())
+        val validSeeds = seedIds.mapNotNull { extractVideoId(it) }.distinct()
+        val chosenSeeds = validSeeds.shuffled(rng).take(3)
+        val chosenQueries = seedQueries.map { it.trim() }.filter { it.length >= 2 }.distinct().shuffled(rng).take(2)
+
+        val result = runBlocking {
+            withTimeoutOrNull(11_000L) {
+                coroutineScope {
+                    val pools = mutableListOf<List<TrackResult>>()
+
+                    if (chosenSeeds.isNotEmpty()) {
+                        val radioJobs = chosenSeeds.map { seed ->
+                            async(Dispatchers.IO) { fetchRadioByVideoId(seed, 12) }
+                        }
+                        radioJobs.forEach { job ->
+                            val list = job.await()
+                            if (list.isNotEmpty()) pools.add(list)
+                        }
+                    }
+
+                    // Supplement with user's local artist taste if fewer than 12 tracks so far
+                    val currentCount = pools.sumOf { it.size }
+                    if (currentCount < 12 && chosenQueries.isNotEmpty()) {
+                        val tasteJobs = chosenQueries.map { artistQuery ->
+                            async(Dispatchers.IO) {
+                                val found = searchWebRemix(artistQuery, FILTER_SONGS, "YouTube Music", isMusicUrl = true, limit = 6)
+                                val seed = found.shuffled(rng).firstOrNull()?.let { extractVideoId(it.id) }
+                                if (seed != null) {
+                                    val radio = fetchRadioByVideoId(seed, 10)
+                                    if (radio.isNotEmpty()) radio else found
+                                } else {
+                                    found
+                                }
+                            }
+                        }
+                        tasteJobs.forEach { job ->
+                            val list = job.await()
+                            if (list.isNotEmpty()) pools.add(list)
+                        }
+                    }
+
+                    // Fallback to live YouTube Music Home Quick Picks (`FEmusic_home`) for brand-new users
+                    if (pools.sumOf { it.size } < 8) {
+                        val homeTracks = fetchMusicHomeQuickPicks(limit = 20)
+                        if (homeTracks.isNotEmpty()) pools.add(homeTracks)
+                    }
+
+                    // Round-robin interleave pools for artist/mood variety, deduplicated by video ID
+                    val seen = HashSet<String>(validSeeds.take(4))
+                    val merged = ArrayList<TrackResult>(limit)
+                    val shuffledPools = pools.map { it.shuffled(rng) }
+                    val maxLen = shuffledPools.maxOfOrNull { it.size } ?: 0
+                    outer@ for (i in 0 until maxLen) {
+                        for (pool in shuffledPools) {
+                            val item = pool.getOrNull(i) ?: continue
+                            val key = extractVideoId(item.id) ?: item.id
+                            if (seen.add(key)) {
+                                merged.add(item)
+                                if (merged.size >= limit) break@outer
+                            }
+                        }
+                    }
+                    merged
+                }
+            }
+        }
+        if (result == null) {
+            okHttpClient.connectionPool.evictAll()
+            return emptyList()
+        }
+        return result
+    }
+
+    private suspend fun fetchRadioByVideoId(seedVideoId: String, limit: Int): List<TrackResult> {
+        return try {
+            val response = innerTube.next(
+                client = YouTubeClient.WEB_REMIX,
+                videoId = seedVideoId,
+                playlistId = "RDAMVM$seedVideoId"
+            )
+            if (!response.status.isSuccess()) return emptyList()
+            val body = response.bodyAsText()
+            if (body.isBlank()) return emptyList()
+
+            val root = JSONObject(body)
+            val renderers = mutableListOf<JSONObject>()
+            collectObjectsByKey(root, "playlistPanelVideoRenderer", renderers)
+
+            val results = mutableListOf<TrackResult>()
+            val seenIds = HashSet<String>().apply { add(seedVideoId) }
+            for (item in renderers) {
+                val vid = item.optString("videoId").trim()
+                if (vid.length != 11 || !seenIds.add(vid)) continue
+                val title = extractRunsText(item.optJSONObject("title"))
+                if (title.isBlank()) continue
+                val byline = extractRunsText(
+                    item.optJSONObject("longBylineText") ?: item.optJSONObject("shortBylineText")
+                )
+                val (artist, album, parsedDur) = parseSubtitleMetadata(byline, "YouTube Music")
+                val lengthDur = parseDurationMs(extractRunsText(item.optJSONObject("lengthText")))
+                val durationMs = if (lengthDur > 0L) lengthDur else parsedDur
+                val thumbs = item.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                val artworkUrl = pickBestThumbFromArray(thumbs, vid)
+
+                results.add(
+                    TrackResult(
+                        id = "https://music.youtube.com/watch?v=$vid",
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
+                        artworkUrl = artworkUrl
+                    )
+                )
+                if (results.size >= limit) break
+            }
+            results
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private suspend fun fetchMusicHomeQuickPicks(limit: Int): List<TrackResult> {
+        return try {
+            val response = innerTube.browse(
+                client = YouTubeClient.WEB_REMIX,
+                browseId = "FEmusic_home",
+                setLogin = false
+            )
+            if (!response.status.isSuccess()) return emptyList()
+            val body = response.bodyAsText()
+            if (body.isBlank()) return emptyList()
+
+            val root = JSONObject(body)
+            val renderers = mutableListOf<JSONObject>()
+            collectObjectsByKey(root, "musicResponsiveListItemRenderer", renderers)
+
+            val results = mutableListOf<TrackResult>()
+            val seenIds = HashSet<String>()
+            for (item in renderers) {
+                val videoId = item.optJSONObject("playlistItemData")?.optString("videoId")?.trim().orEmpty()
+                if (videoId.length != 11 || !seenIds.add(videoId)) continue
+                val flexCols = item.optJSONArray("flexColumns") ?: continue
+                val title = extractRunsText(
+                    flexCols.optJSONObject(0)
+                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                        ?.optJSONObject("text")
+                )
+                if (title.isBlank()) continue
+                val subtitle = extractRunsText(
+                    flexCols.optJSONObject(1)
+                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                        ?.optJSONObject("text")
+                )
+                val (artist, album, durationMs) = parseSubtitleMetadata(subtitle, "YouTube Music")
+                val thumbs = item.optJSONObject("thumbnail")
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+                val artworkUrl = pickBestThumbFromArray(thumbs, videoId)
+                results.add(
+                    TrackResult(
+                        id = "https://music.youtube.com/watch?v=$videoId",
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
+                        artworkUrl = artworkUrl
+                    )
+                )
+                if (results.size >= limit) break
+            }
+            results
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
      * Fetches Metrolist-style Up Next / Radio related tracks via InnerTubeX `next()` (`RDAMVM<id>`).
      */
     fun getRelatedTracks(trackUrlOrId: String, limit: Int = 20): List<TrackResult> {
         val seedVideoId = extractVideoId(trackUrlOrId) ?: return emptyList()
-
         return runBlocking {
             withTimeoutOrNull(10_000L) {
-                try {
-                    val response = innerTube.next(
-                        client = YouTubeClient.WEB_REMIX,
-                        videoId = seedVideoId,
-                        playlistId = "RDAMVM$seedVideoId"
-                    )
-                    if (!response.status.isSuccess()) return@withTimeoutOrNull emptyList()
-                    val body = response.bodyAsText()
-                    if (body.isBlank()) return@withTimeoutOrNull emptyList()
-
-                    val root = JSONObject(body)
-                    val renderers = mutableListOf<JSONObject>()
-                    collectObjectsByKey(root, "playlistPanelVideoRenderer", renderers)
-
-                    val results = mutableListOf<TrackResult>()
-                    val seenIds = HashSet<String>().apply { add(seedVideoId) }
-
-                    for (item in renderers) {
-                        val vid = item.optString("videoId").trim()
-                        if (vid.length != 11 || !seenIds.add(vid)) continue
-
-                        val title = extractRunsText(item.optJSONObject("title"))
-                        if (title.isBlank()) continue
-
-                        val byline = extractRunsText(
-                            item.optJSONObject("longBylineText") ?: item.optJSONObject("shortBylineText")
-                        )
-                        val (artist, album, parsedDur) = parseSubtitleMetadata(byline, "YouTube Music")
-                        val lengthDur = parseDurationMs(extractRunsText(item.optJSONObject("lengthText")))
-                        val durationMs = if (lengthDur > 0L) lengthDur else parsedDur
-
-                        val thumbs = item.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
-                        val artworkUrl = pickBestThumbFromArray(thumbs, vid)
-
-                        results.add(
-                            TrackResult(
-                                id = "https://music.youtube.com/watch?v=$vid",
-                                title = title,
-                                artist = artist,
-                                album = album,
-                                durationMs = durationMs,
-                                artworkUrl = artworkUrl
-                            )
-                        )
-                        if (results.size >= limit) break
-                    }
-                    results
-                } catch (_: Exception) {
-                    emptyList()
-                }
+                fetchRadioByVideoId(seedVideoId, limit)
             }
         } ?: emptyList()
     }
