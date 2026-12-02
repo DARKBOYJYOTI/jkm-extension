@@ -242,6 +242,7 @@ object YouTubeMusicClient {
         val clientName: String,
         val clientVersion: String,
         val userAgent: String,
+        val allowMuxedProgressive: Boolean,
         val extraFields: Map<String, Any>
     )
 
@@ -257,6 +258,7 @@ object YouTubeMusicClient {
             clientName = "IOS",
             clientVersion = "20.10.4",
             userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            allowMuxedProgressive = false,
             extraFields = mapOf(
                 "deviceMake" to "Apple",
                 "deviceModel" to "iPhone16,2",
@@ -268,13 +270,48 @@ object YouTubeMusicClient {
             clientName = "ANDROID",
             clientVersion = "20.10.38",
             userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            allowMuxedProgressive = false,
             extraFields = mapOf(
                 "osName" to "Android",
                 "osVersion" to "14",
                 "androidSdkVersion" to 34
             )
+        ),
+        // Metrolist-style tokenless fallback: IOS_PRODUCER requires no PO token and serves
+        // progressive itag=18 even on Made-for-Kids videos where IOS/ANDROID adaptive audio 403s.
+        InnertubeClientConfig(
+            clientName = "IOS_PRODUCER",
+            clientVersion = "0.101.2",
+            userAgent = "com.google.ios.youtube.producer/0.101.2 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            allowMuxedProgressive = true,
+            extraFields = mapOf(
+                "deviceMake" to "Apple",
+                "deviceModel" to "iPhone16,2",
+                "osName" to "iPhone",
+                "osVersion" to "18.3.2.22D82"
+            )
         )
     )
+
+    /**
+     * Validates a candidate CDN URL with a lightweight 2-byte Range probe so 403/PO-token-gated
+     * streams are rejected immediately and the resolver rotates to the next healthy client.
+     */
+    private fun probeStreamPlayable(url: String, userAgent: String): Boolean {
+        return try {
+            val probeReq = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", userAgent)
+                .header("Range", "bytes=0-1")
+                .build()
+            OkHttpDownloader.instance.httpClient.newCall(probeReq).execute().use { resp ->
+                resp.code == 200 || resp.code == 206
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private fun resolveViaInnertubeFallback(videoId: String): ResolvedAudio? {
         val locale = Locale.getDefault()
@@ -312,24 +349,46 @@ object YouTubeMusicClient {
                     val status = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
                     if (!status.equals("OK", ignoreCase = true)) return@use
 
-                    val adaptive = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
-                        ?: return@use
-
+                    val streamingData = root.optJSONObject("streamingData") ?: return@use
                     val audioFormats = mutableListOf<InnertubeAudioFormat>()
-                    for (i in 0 until adaptive.length()) {
-                        val fmt = adaptive.optJSONObject(i) ?: continue
-                        val mime = fmt.optString("mimeType").orEmpty()
-                        if (!mime.startsWith("audio/", ignoreCase = true)) continue
-                        val streamUrl = fmt.optString("url").trim()
-                        if (streamUrl.isBlank()) continue
-                        audioFormats.add(
-                            InnertubeAudioFormat(
-                                url = streamUrl,
-                                isMp4 = mime.contains("mp4", ignoreCase = true),
-                                bitrate = fmt.optInt("bitrate", fmt.optInt("averageBitrate", 0)),
-                                approxDurationMs = fmt.optString("approxDurationMs").toLongOrNull() ?: 0L
+
+                    val adaptive = streamingData.optJSONArray("adaptiveFormats")
+                    if (adaptive != null) {
+                        for (i in 0 until adaptive.length()) {
+                            val fmt = adaptive.optJSONObject(i) ?: continue
+                            val mime = fmt.optString("mimeType").orEmpty()
+                            if (!mime.startsWith("audio/", ignoreCase = true)) continue
+                            val streamUrl = fmt.optString("url").trim()
+                            if (streamUrl.isBlank()) continue
+                            audioFormats.add(
+                                InnertubeAudioFormat(
+                                    url = streamUrl,
+                                    isMp4 = mime.contains("mp4", ignoreCase = true),
+                                    bitrate = fmt.optInt("bitrate", fmt.optInt("averageBitrate", 0)),
+                                    approxDurationMs = fmt.optString("approxDurationMs").toLongOrNull() ?: 0L
+                                )
                             )
-                        )
+                        }
+                    }
+
+                    if (audioFormats.isEmpty() && cfg.allowMuxedProgressive) {
+                        val muxed = streamingData.optJSONArray("formats")
+                        if (muxed != null) {
+                            for (i in 0 until muxed.length()) {
+                                val fmt = muxed.optJSONObject(i) ?: continue
+                                val streamUrl = fmt.optString("url").trim()
+                                if (streamUrl.isBlank()) continue
+                                val mime = fmt.optString("mimeType").orEmpty()
+                                audioFormats.add(
+                                    InnertubeAudioFormat(
+                                        url = streamUrl,
+                                        isMp4 = mime.contains("mp4", ignoreCase = true),
+                                        bitrate = fmt.optInt("bitrate", fmt.optInt("averageBitrate", 0)),
+                                        approxDurationMs = fmt.optString("approxDurationMs").toLongOrNull() ?: 0L
+                                    )
+                                )
+                            }
+                        }
                     }
                     if (audioFormats.isEmpty()) return@use
 
@@ -338,6 +397,10 @@ object YouTubeMusicClient {
                             .thenByDescending { it.bitrate }
                     )
                     val primary = ranked.first()
+                    if (!probeStreamPlayable(primary.url, cfg.userAgent)) {
+                        return@use
+                    }
+
                     val fallback = ranked.firstOrNull { it.url != primary.url && it.isMp4 != primary.isMp4 }
                         ?: ranked.firstOrNull { it.url != primary.url }
 
