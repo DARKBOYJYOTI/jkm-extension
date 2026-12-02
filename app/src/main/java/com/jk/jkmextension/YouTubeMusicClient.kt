@@ -278,7 +278,7 @@ object YouTubeMusicClient {
 
         val bestThumb = meta?.thumbnails
             ?.filter { it.url.isNotBlank() }
-            ?.maxByOrNull { it.width * it.height }
+            ?.maxByOrNull { (it.width ?: 0) * (it.height ?: 0) }
             ?.url
             ?.let { upgradeThumbnailUrl(it) }
             ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
