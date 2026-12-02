@@ -1,17 +1,3 @@
-# NewPipeExtractor & Rhino JS engine
--keep class org.schabi.newpipe.extractor.** { *; }
--keep class org.mozilla.javascript.** { *; }
--dontwarn org.schabi.newpipe.extractor.**
--dontwarn org.mozilla.javascript.**
--dontwarn org.mozilla.classfile.**
--dontwarn com.grack.nanojson.**
--dontwarn org.jsoup.**
--dontwarn org.conscrypt.**
--dontwarn org.bouncycastle.**
--dontwarn org.openjsse.**
--dontwarn javax.naming.**
--dontwarn java.lang.invoke.**
-
 # Metrolist InnerTubeX, QuackJS, Ktor & kotlinx.serialization
 -keep class com.metrolist.innertubex.** { *; }
 -keep class com.metrolist.quackjs.** { *; }
@@ -25,3 +11,8 @@
 -dontwarn kotlinx.serialization.**
 -dontwarn com.metrolist.innertubex.**
 -dontwarn com.metrolist.quackjs.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn javax.naming.**
+-dontwarn java.lang.invoke.**

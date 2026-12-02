@@ -9,16 +9,31 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Implements JK Music Extension API v1 (`info`, `search`, `resolve`).
+ * Implements JK Music Extension API v1 (`info`, `search`, `resolve`, `related`).
  */
 class JkmExtensionProvider : ContentProvider() {
 
     override fun onCreate(): Boolean {
-        // Pre-warm NewPipeExtractor off the main thread so the first search/play is fast.
+        // Pre-warm InnerTubeX off the main thread so the first search/play is fast.
         Thread {
             try { YouTubeMusicClient.warmUp() } catch (_: Exception) {}
         }.start()
         return true
+    }
+
+    private fun serializeTracks(tracks: List<YouTubeMusicClient.TrackResult>): String {
+        val arr = JSONArray()
+        for (t in tracks) {
+            val obj = JSONObject()
+            obj.put("id", t.id)
+            obj.put("title", t.title)
+            obj.put("artist", t.artist)
+            obj.put("album", t.album)
+            obj.put("durationMs", t.durationMs)
+            obj.put("artworkUrl", t.artworkUrl)
+            arr.put(obj)
+        }
+        return arr.toString()
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
@@ -30,6 +45,7 @@ class JkmExtensionProvider : ContentProvider() {
                 result.putString("version", BuildConfig.VERSION_NAME)
                 result.putString("description", "Online music source extension for JK Music")
                 result.putBoolean("supports_search", true)
+                result.putBoolean("supports_related", true)
                 result.putBoolean("supports_home", false)
             }
             "search" -> {
@@ -40,21 +56,24 @@ class JkmExtensionProvider : ContentProvider() {
                 }
                 try {
                     val tracks = YouTubeMusicClient.searchSongs(query)
-                    val arr = JSONArray()
-                    for (t in tracks) {
-                        val obj = JSONObject()
-                        obj.put("id", t.id)
-                        obj.put("title", t.title)
-                        obj.put("artist", t.artist)
-                        obj.put("album", t.album)
-                        obj.put("durationMs", t.durationMs)
-                        obj.put("artworkUrl", t.artworkUrl)
-                        arr.put(obj)
-                    }
-                    result.putString("tracks_json", arr.toString())
+                    result.putString("tracks_json", serializeTracks(tracks))
                 } catch (e: Exception) {
                     result.putString("tracks_json", "[]")
                     result.putString("error", e.message ?: "Search failed")
+                }
+            }
+            "related" -> {
+                val trackId = arg?.trim().orEmpty()
+                if (trackId.isBlank()) {
+                    result.putString("tracks_json", "[]")
+                    return result
+                }
+                try {
+                    val tracks = YouTubeMusicClient.getRelatedTracks(trackId)
+                    result.putString("tracks_json", serializeTracks(tracks))
+                } catch (e: Exception) {
+                    result.putString("tracks_json", "[]")
+                    result.putString("error", e.message ?: "Related tracks failed")
                 }
             }
             "resolve" -> {

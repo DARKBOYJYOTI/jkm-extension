@@ -8,38 +8,63 @@ import com.metrolist.innertubex.extraction.AudioQuality
 import com.metrolist.innertubex.extraction.ContentHints
 import com.metrolist.innertubex.extraction.InnerTubeExtractor
 import com.metrolist.innertubex.extraction.YtConfigParserImpl
+import com.metrolist.innertubex.models.YouTubeClient
 import com.metrolist.innertubex.models.YouTubeLocale
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.compression.ContentEncoding
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
-import org.schabi.newpipe.extractor.Image
-import org.schabi.newpipe.extractor.NewPipe
-import org.schabi.newpipe.extractor.ServiceList
-import org.schabi.newpipe.extractor.localization.Localization
-import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
-import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
-import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/**
+ * Pure Metrolist InnerTubeX client powering Search (songs + videos), Up Next / Radio queue,
+ * and multi-client stream extraction with QuackJS deciphering.
+ */
 object YouTubeMusicClient {
 
-    @Volatile
-    private var initialized = false
+    private const val DEFAULT_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
 
-    private val searchPool = Executors.newCachedThreadPool()
+    // YouTube Music WEB_REMIX search filter params (matching Metrolist)
+    private const val FILTER_SONGS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+    private const val FILTER_VIDEOS = "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D"
+
+    private val warmupExecutor = Executors.newSingleThreadExecutor()
+
+    private val okHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dispatcher(Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            })
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     private val ktorHttpClient: HttpClient by lazy {
         HttpClient(OkHttp) {
             engine {
-                preconfigured = OkHttpDownloader.instance.httpClient
+                preconfigured = okHttpClient
             }
             install(ContentNegotiation) {
                 json(
@@ -109,8 +134,7 @@ object YouTubeMusicClient {
     )
 
     fun warmUp() {
-        ensureInit()
-        searchPool.execute {
+        warmupExecutor.execute {
             try {
                 runBlocking {
                     withTimeoutOrNull(10_000L) {
@@ -119,16 +143,6 @@ object YouTubeMusicClient {
                 }
             } catch (_: Exception) {
                 // Best-effort background warmup
-            }
-        }
-    }
-
-    private fun ensureInit() {
-        if (initialized) return
-        synchronized(this) {
-            if (!initialized) {
-                NewPipe.init(OkHttpDownloader.instance, Localization.DEFAULT)
-                initialized = true
             }
         }
     }
@@ -142,27 +156,6 @@ object YouTubeMusicClient {
         return shortMatch?.takeIf { it.isNotBlank() }
     }
 
-    private fun resolutionRank(level: Image.ResolutionLevel?): Int = when (level) {
-        Image.ResolutionLevel.HIGH -> 3
-        Image.ResolutionLevel.MEDIUM -> 2
-        Image.ResolutionLevel.LOW -> 1
-        else -> 0
-    }
-
-    private fun pickOptimalThumbnail(images: List<Image>?, trackUrl: String): String {
-        val valid = images?.filter { !it.url.isNullOrBlank() }.orEmpty()
-        if (valid.isNotEmpty()) {
-            val best = valid.sortedWith(
-                compareByDescending<Image> {
-                    if (it.width > 0 && it.height > 0) it.width * it.height else 0
-                }.thenByDescending { resolutionRank(it.estimatedResolutionLevel) }
-            ).first()
-            return upgradeThumbnailUrl(best.url)
-        }
-        val vid = extractVideoId(trackUrl)
-        return if (!vid.isNullOrBlank()) "https://i.ytimg.com/vi/$vid/hqdefault.jpg" else ""
-    }
-
     private fun upgradeThumbnailUrl(url: String): String {
         return if (url.contains("googleusercontent.com") && url.contains("=w")) {
             url.replace(Regex("=w\\d+-h\\d+[^&\\s]*"), "=w544-h544-l90-rj")
@@ -171,66 +164,193 @@ object YouTubeMusicClient {
         }
     }
 
+    private fun parseDurationMs(text: String): Long {
+        val trimmed = text.trim()
+        if (!Regex("^\\d{1,2}(:\\d{2}){1,2}$").matches(trimmed)) return 0L
+        val parts = trimmed.split(":").mapNotNull { it.toLongOrNull() }
+        return when (parts.size) {
+            2 -> (parts[0] * 60L + parts[1]) * 1000L
+            3 -> (parts[0] * 3600L + parts[1] * 60L + parts[2]) * 1000L
+            else -> 0L
+        }
+    }
+
+    private fun extractRunsText(obj: JSONObject?): String {
+        val runs = obj?.optJSONArray("runs") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            val text = runs.optJSONObject(i)?.optString("text").orEmpty()
+            sb.append(text)
+        }
+        return sb.toString().trim()
+    }
+
+    private fun pickBestThumbFromArray(thumbs: JSONArray?, videoId: String): String {
+        var bestUrl = ""
+        var bestArea = -1
+        if (thumbs != null) {
+            for (i in 0 until thumbs.length()) {
+                val t = thumbs.optJSONObject(i) ?: continue
+                val u = t.optString("url").trim()
+                if (u.isBlank()) continue
+                val area = t.optInt("width", 0) * t.optInt("height", 0)
+                if (area >= bestArea) {
+                    bestArea = area
+                    bestUrl = u
+                }
+            }
+        }
+        return if (bestUrl.isNotBlank()) {
+            upgradeThumbnailUrl(bestUrl)
+        } else {
+            "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        }
+    }
+
+    private fun collectObjectsByKey(node: Any?, key: String, out: MutableList<JSONObject>) {
+        when (node) {
+            is JSONObject -> {
+                val matched = node.optJSONObject(key)
+                if (matched != null) {
+                    out.add(matched)
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k == key) continue
+                    collectObjectsByKey(node.opt(k), key, out)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectObjectsByKey(node.opt(i), key, out)
+                }
+            }
+        }
+    }
+
+    private fun parseSubtitleMetadata(
+        subtitle: String,
+        defaultAlbum: String
+    ): Triple<String, String, Long> {
+        var durationMs = 0L
+        val cleanParts = mutableListOf<String>()
+        for (raw in subtitle.split("•")) {
+            val part = raw.trim()
+            if (part.isEmpty()) continue
+            val dur = parseDurationMs(part)
+            if (dur > 0L) {
+                durationMs = dur
+                continue
+            }
+            val lower = part.lowercase(Locale.ROOT)
+            if (lower == "song" || lower == "video" || lower == "episode" || lower == "podcast") continue
+            if (lower.endsWith("views") || lower.endsWith("plays") || lower.endsWith("watching")) continue
+            if (Regex("^\\d{4}$").matches(part)) continue
+            cleanParts.add(part)
+        }
+        val artist = cleanParts.firstOrNull().orEmpty().ifBlank { "Unknown Artist" }
+        val album = cleanParts.getOrNull(1).orEmpty().ifBlank { defaultAlbum }
+        return Triple(artist, album, durationMs)
+    }
+
     /**
-     * Searches both YouTube Music songs AND general YouTube videos/podcasts in parallel,
-     * returning official songs first followed by unique videos/podcasts/mixes.
+     * Searches YouTube Music songs AND YouTube videos/podcasts in parallel via Metrolist's
+     * InnerTubeX WEB_REMIX API, deduplicated by video ID.
      */
-    fun searchSongs(query: String, limit: Int = 16): List<TrackResult> {
-        ensureInit()
+    fun searchSongs(query: String, limit: Int = 18): List<TrackResult> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
 
-        val ytService = ServiceList.YouTube
-        val musicFuture = searchPool.submit(Callable {
-            runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS), "YouTube Music", 8)
-        })
-        val videoFuture = searchPool.submit(Callable {
-            runSearch(ytService, trimmed, listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), "YouTube", 8)
-        })
+        return runBlocking {
+            withTimeoutOrNull(12_000L) {
+                coroutineScope {
+                    val songsDeferred = async(Dispatchers.IO) {
+                        searchWebRemix(trimmed, FILTER_SONGS, "YouTube Music", isMusicUrl = true, limit = 10)
+                    }
+                    val videosDeferred = async(Dispatchers.IO) {
+                        searchWebRemix(trimmed, FILTER_VIDEOS, "YouTube", isMusicUrl = false, limit = 8)
+                    }
+                    val songs = songsDeferred.await()
+                    val videos = videosDeferred.await()
 
-        val musicItems = try { musicFuture.get(10, TimeUnit.SECONDS) } catch (_: Exception) { emptyList() }
-        val videoItems = try { videoFuture.get(10, TimeUnit.SECONDS) } catch (_: Exception) { emptyList() }
-
-        val merged = ArrayList<TrackResult>(limit)
-        val seenKeys = HashSet<String>()
-
-        for (item in musicItems + videoItems) {
-            val dedupKey = extractVideoId(item.id) ?: item.id
-            if (seenKeys.add(dedupKey)) {
-                merged.add(item)
-                if (merged.size >= limit) break
+                    val merged = ArrayList<TrackResult>(limit)
+                    val seenIds = HashSet<String>()
+                    for (item in songs + videos) {
+                        val key = extractVideoId(item.id) ?: item.id
+                        if (seenIds.add(key)) {
+                            merged.add(item)
+                            if (merged.size >= limit) break
+                        }
+                    }
+                    merged
+                }
             }
-        }
-        return merged
+        } ?: emptyList()
     }
 
-    private fun runSearch(
-        service: org.schabi.newpipe.extractor.StreamingService,
+    private suspend fun searchWebRemix(
         query: String,
-        contentFilters: List<String>,
-        albumLabel: String,
+        params: String,
+        defaultAlbum: String,
+        isMusicUrl: Boolean,
         limit: Int
     ): List<TrackResult> {
         return try {
-            val extractor = service.getSearchExtractor(query, contentFilters, "")
-            extractor.fetchPage()
-            val page = extractor.initialPage
+            val response = innerTube.search(
+                client = YouTubeClient.WEB_REMIX,
+                query = query,
+                params = params,
+                setLogin = false
+            )
+            if (!response.status.isSuccess()) return emptyList()
+            val body = response.bodyAsText()
+            if (body.isBlank()) return emptyList()
+
+            val root = JSONObject(body)
+            val renderers = mutableListOf<JSONObject>()
+            collectObjectsByKey(root, "musicResponsiveListItemRenderer", renderers)
+
             val results = mutableListOf<TrackResult>()
-            for (item in page.items) {
-                if (item !is StreamInfoItem) continue
-                val url = item.url?.trim().orEmpty()
-                val title = item.name?.trim().orEmpty()
-                if (url.isBlank() || title.isBlank()) continue
-                val durationMs = if (item.duration > 0L) item.duration * 1000L else 0L
-                val artist = item.uploaderName?.trim().orEmpty().ifBlank { "Unknown Artist" }
+            for (item in renderers) {
+                val videoId = item.optJSONObject("playlistItemData")?.optString("videoId")?.trim().orEmpty()
+                if (videoId.length != 11) continue
+
+                val flexCols = item.optJSONArray("flexColumns") ?: continue
+                val title = extractRunsText(
+                    flexCols.optJSONObject(0)
+                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                        ?.optJSONObject("text")
+                )
+                if (title.isBlank()) continue
+
+                val subtitle = extractRunsText(
+                    flexCols.optJSONObject(1)
+                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                        ?.optJSONObject("text")
+                )
+                val (artist, album, durationMs) = parseSubtitleMetadata(subtitle, defaultAlbum)
+
+                val thumbs = item.optJSONObject("thumbnail")
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+                val artworkUrl = pickBestThumbFromArray(thumbs, videoId)
+
+                val trackUrl = if (isMusicUrl) {
+                    "https://music.youtube.com/watch?v=$videoId"
+                } else {
+                    "https://www.youtube.com/watch?v=$videoId"
+                }
+
                 results.add(
                     TrackResult(
-                        id = url,
+                        id = trackUrl,
                         title = title,
                         artist = artist,
-                        album = albumLabel,
+                        album = album,
                         durationMs = durationMs,
-                        artworkUrl = pickOptimalThumbnail(item.thumbnails, url)
+                        artworkUrl = artworkUrl
                     )
                 )
                 if (results.size >= limit) break
@@ -239,6 +359,68 @@ object YouTubeMusicClient {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    /**
+     * Fetches Metrolist-style Up Next / Radio related tracks via InnerTubeX `next()` (`RDAMVM<id>`).
+     */
+    fun getRelatedTracks(trackUrlOrId: String, limit: Int = 20): List<TrackResult> {
+        val seedVideoId = extractVideoId(trackUrlOrId) ?: return emptyList()
+
+        return runBlocking {
+            withTimeoutOrNull(10_000L) {
+                try {
+                    val response = innerTube.next(
+                        client = YouTubeClient.WEB_REMIX,
+                        videoId = seedVideoId,
+                        playlistId = "RDAMVM$seedVideoId"
+                    )
+                    if (!response.status.isSuccess()) return@withTimeoutOrNull emptyList()
+                    val body = response.bodyAsText()
+                    if (body.isBlank()) return@withTimeoutOrNull emptyList()
+
+                    val root = JSONObject(body)
+                    val renderers = mutableListOf<JSONObject>()
+                    collectObjectsByKey(root, "playlistPanelVideoRenderer", renderers)
+
+                    val results = mutableListOf<TrackResult>()
+                    val seenIds = HashSet<String>().apply { add(seedVideoId) }
+
+                    for (item in renderers) {
+                        val vid = item.optString("videoId").trim()
+                        if (vid.length != 11 || !seenIds.add(vid)) continue
+
+                        val title = extractRunsText(item.optJSONObject("title"))
+                        if (title.isBlank()) continue
+
+                        val byline = extractRunsText(
+                            item.optJSONObject("longBylineText") ?: item.optJSONObject("shortBylineText")
+                        )
+                        val (artist, album, parsedDur) = parseSubtitleMetadata(byline, "YouTube Music")
+                        val lengthDur = parseDurationMs(extractRunsText(item.optJSONObject("lengthText")))
+                        val durationMs = if (lengthDur > 0L) lengthDur else parsedDur
+
+                        val thumbs = item.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                        val artworkUrl = pickBestThumbFromArray(thumbs, vid)
+
+                        results.add(
+                            TrackResult(
+                                id = "https://music.youtube.com/watch?v=$vid",
+                                title = title,
+                                artist = artist,
+                                album = album,
+                                durationMs = durationMs,
+                                artworkUrl = artworkUrl
+                            )
+                        )
+                        if (results.size >= limit) break
+                    }
+                    results
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        } ?: emptyList()
     }
 
     /**
@@ -271,7 +453,7 @@ object YouTubeMusicClient {
         val userAgent = stream.headers.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
             ?.value?.takeIf { it.isNotBlank() }
-            ?: OkHttpDownloader.USER_AGENT
+            ?: DEFAULT_USER_AGENT
 
         val meta = stream.mediaMetadata
         val durationMs = (meta?.durationSeconds ?: 0L).coerceAtLeast(0L) * 1000L

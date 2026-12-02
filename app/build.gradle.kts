@@ -59,7 +59,6 @@ kotlin {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.3")
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
     implementation("com.github.MetrolistGroup.innertubex:innertubex:v0.13.2")
     implementation("io.ktor:ktor-client-okhttp:3.6.0")
     implementation("io.ktor:ktor-client-content-negotiation:3.6.0")
