@@ -372,78 +372,134 @@ object YouTubeMusicClient {
     }
 
     /**
-     * Builds a personalized, Metrolist-style Online Mix for the Home shelf:
-     * 1. Pulls parallel YouTube Music radio mixes (`RDAMVM<id>`) from rotated recently-played seeds.
-     * 2. Expands with top local taste queries (favorite artists) if online history is sparse.
-     * 3. Falls back to live `FEmusic_home` Quick Picks for fresh installs, shuffled by [refreshNonce].
+     * Personalized Home Mix, YouTube-Music style: several pools with different jobs, blended on a
+     * weighted schedule so the feed feels familiar AND surprising (not a one-note "more of the
+     * same" radio).
+     *  - NOW      : radio of your latest play (what you are into this minute).
+     *  - TASTE    : radios of older plays (wider taste, avoids a one-song feed).
+     *  - ADJACENT : radios started from your favourite artists' songs (new artists, same vibe).
+     *  - MOOD     : time-of-day flavoured search, biased to your artists.
+     *  - HOME     : live `FEmusic_home` picks (YouTube's own trending/new for your locale),
+     *               always included, not only for brand-new users.
+     * Every pool has a soft timeout, so one slow request never wipes the whole mix.
      */
     fun getHomeMix(
         seedIds: List<String>,
         seedQueries: List<String>,
         refreshNonce: Int = 0,
-        limit: Int = 20
+        limit: Int = 30
     ): List<TrackResult> {
-        val rng = java.util.Random(if (refreshNonce != 0) refreshNonce.toLong() else System.currentTimeMillis())
+        val rng = java.util.Random(
+            if (refreshNonce != 0) refreshNonce.toLong() * 31L + 7L else System.currentTimeMillis()
+        )
+        // seedIds arrive most-recent-first.
         val validSeeds = seedIds.mapNotNull { extractVideoId(it) }.distinct()
-        val chosenSeeds = validSeeds.shuffled(rng).take(3)
-        val chosenQueries = seedQueries.map { it.trim() }.filter { it.length >= 2 }.distinct().shuffled(rng).take(2)
+        val latestSeed = validSeeds.firstOrNull()
+        val olderSeeds = validSeeds.drop(1).shuffled(rng).take(2)
+        val queries = seedQueries.map { it.trim() }.filter { it.length >= 2 }.distinct().shuffled(rng)
+        val adjacentQueries = queries.take(2)
+        val moodWord = when (java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)) {
+            in 5..10 -> "morning feel good"
+            in 11..16 -> "upbeat"
+            in 17..21 -> "evening vibes"
+            else -> "late night chill"
+        }
+        val moodQuery = (queries.getOrNull(2) ?: queries.firstOrNull())
+            ?.let { "$it $moodWord" } ?: "$moodWord songs"
 
         val result = runBlocking {
             withTimeoutOrNull(11_000L) {
                 coroutineScope {
-                    val pools = mutableListOf<List<TrackResult>>()
+                    suspend fun soft(block: suspend () -> List<TrackResult>): List<TrackResult> =
+                        withTimeoutOrNull(9_500L) {
+                            try { block() } catch (_: Exception) { emptyList<TrackResult>() }
+                        } ?: emptyList()
 
-                    if (chosenSeeds.isNotEmpty()) {
-                        val radioJobs = chosenSeeds.map { seed ->
-                            async(Dispatchers.IO) { fetchRadioByVideoId(seed, 12) }
-                        }
-                        radioJobs.forEach { job ->
-                            val list = job.await()
-                            if (list.isNotEmpty()) pools.add(list)
-                        }
+                    val nowD = latestSeed?.let { seed ->
+                        async(Dispatchers.IO) { soft { fetchRadioByVideoId(seed, 14) } }
                     }
-
-                    // Supplement with user's local artist taste if fewer than 12 tracks so far
-                    val currentCount = pools.sumOf { it.size }
-                    if (currentCount < 12 && chosenQueries.isNotEmpty()) {
-                        val tasteJobs = chosenQueries.map { artistQuery ->
-                            async(Dispatchers.IO) {
-                                val found = searchWebRemix(artistQuery, FILTER_SONGS, "YouTube Music", isMusicUrl = true, limit = 6)
+                    val tasteD = olderSeeds.map { seed ->
+                        async(Dispatchers.IO) { soft { fetchRadioByVideoId(seed, 10) } }
+                    }
+                    val adjacentD = adjacentQueries.map { q ->
+                        async(Dispatchers.IO) {
+                            soft {
+                                val found = searchWebRemix(q, FILTER_SONGS, "YouTube Music", isMusicUrl = true, limit = 8)
                                 val seed = found.shuffled(rng).firstOrNull()?.let { extractVideoId(it.id) }
-                                if (seed != null) {
-                                    val radio = fetchRadioByVideoId(seed, 10)
-                                    if (radio.isNotEmpty()) radio else found
-                                } else {
-                                    found
-                                }
+                                val radio = if (seed != null) fetchRadioByVideoId(seed, 12) else emptyList()
+                                // Radio first (new artists, same vibe), the artist's own songs after.
+                                radio + found
                             }
                         }
-                        tasteJobs.forEach { job ->
-                            val list = job.await()
-                            if (list.isNotEmpty()) pools.add(list)
-                        }
                     }
-
-                    // Fallback to live YouTube Music Home Quick Picks (`FEmusic_home`) for brand-new users
-                    if (pools.sumOf { it.size } < 8) {
-                        val homeTracks = fetchMusicHomeQuickPicks(limit = 20)
-                        if (homeTracks.isNotEmpty()) pools.add(homeTracks)
+                    val moodD = async(Dispatchers.IO) {
+                        soft { searchWebRemix(moodQuery, FILTER_SONGS, "YouTube Music", isMusicUrl = true, limit = 10) }
                     }
+                    val homeD = async(Dispatchers.IO) { soft { fetchMusicHomeQuickPicks(limit = 20) } }
 
-                    // Round-robin interleave pools for artist/mood variety, deduplicated by video ID
-                    val seen = HashSet<String>(validSeeds.take(4))
+                    // NOW keeps radio order (most relevant first); the rest are shuffled for variety.
+                    val pNow = (nowD?.await() ?: emptyList()).toMutableList()
+                    val pTaste = tasteD.flatMap { it.await() }.shuffled(rng).toMutableList()
+                    val pAdj = adjacentD.flatMap { it.await() }.shuffled(rng).toMutableList()
+                    val pMood = moodD.await().shuffled(rng).toMutableList()
+                    val pHome = homeD.await().shuffled(rng).toMutableList()
+
+                    val seen = HashSet<String>(validSeeds.take(6))
+                    val artistCount = HashMap<String, Int>()
                     val merged = ArrayList<TrackResult>(limit)
-                    val shuffledPools = pools.map { it.shuffled(rng) }
-                    val maxLen = shuffledPools.maxOfOrNull { it.size } ?: 0
-                    outer@ for (i in 0 until maxLen) {
-                        for (pool in shuffledPools) {
-                            val item = pool.getOrNull(i) ?: continue
-                            val key = extractVideoId(item.id) ?: item.id
-                            if (seen.add(key)) {
-                                merged.add(item)
-                                if (merged.size >= limit) break@outer
+
+                    fun pick(pool: MutableList<TrackResult>, cap: Int): TrackResult? {
+                        var i = 0
+                        while (i < pool.size) {
+                            val t = pool[i]
+                            val key = extractVideoId(t.id) ?: t.id
+                            // Drop seen tracks and long mixes / podcasts (> 12 min).
+                            if (key in seen || t.durationMs > 12 * 60_000L) {
+                                pool.removeAt(i)
+                                continue
+                            }
+                            val artist = t.artist.trim().lowercase(Locale.ROOT)
+                            val lastArtist = merged.lastOrNull()?.artist?.trim()?.lowercase(Locale.ROOT)
+                            if ((artistCount[artist] ?: 0) >= cap || artist == lastArtist) {
+                                i++
+                                continue
+                            }
+                            pool.removeAt(i)
+                            seen.add(key)
+                            artistCount[artist] = (artistCount[artist] ?: 0) + 1
+                            return t
+                        }
+                        return null
+                    }
+
+                    // N=now, H=home/trending, A=adjacent artists, T=older taste, M=mood.
+                    // Opens with a sure-hit, then keeps alternating familiar and fresh.
+                    val schedule = "NHATNMHATHNA"
+                    var step = 0
+                    while (merged.size < limit && step < limit * 6) {
+                        val slot = schedule[step % schedule.length]
+                        step++
+                        val order = when (slot) {
+                            'N' -> listOf(pNow, pAdj, pHome, pTaste, pMood)
+                            'H' -> listOf(pHome, pMood, pAdj, pTaste, pNow)
+                            'A' -> listOf(pAdj, pTaste, pHome, pMood, pNow)
+                            'T' -> listOf(pTaste, pAdj, pNow, pHome, pMood)
+                            else -> listOf(pMood, pHome, pAdj, pTaste, pNow)
+                        }
+                        var got: TrackResult? = null
+                        for (pool in order) {
+                            got = pick(pool, 2)
+                            if (got != null) break
+                        }
+                        if (got == null) {
+                            // Pools are thin: relax the per-artist cap rather than return fewer songs.
+                            for (pool in order) {
+                                got = pick(pool, 3)
+                                if (got != null) break
                             }
                         }
+                        if (got == null) break
+                        merged.add(got)
                     }
                     merged
                 }
