@@ -1,0 +1,41 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- JK Media Player central Play Arrow + Music Note mark (shifted slightly up-left for badge balance) -->
+    <group
+        android:translateX="-4"
+        android:translateY="-4">
+        <path
+            android:fillColor="#33000000"
+            android:pathData="M 43.5,37.5 C 43.5,35.5 46.0,34.2 47.7,35.2 L 77.7,53.7 C 79.3,54.7 79.3,57.3 77.7,58.3 L 47.7,76.8 C 46.0,77.8 43.5,76.5 43.5,74.5 Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M 42,35.5 C 42,33.5 44.5,32.2 46.2,33.2 L 76.2,51.7 C 77.8,52.7 77.8,55.3 76.2,56.3 L 46.2,74.8 C 44.5,75.8 42,74.5 42,72.5 Z M 54.24,44.96 v 12.87 c -0.72,-0.41 -1.55,-0.67 -2.44,-0.67 c -2.70,0.00 -4.88,2.18 -4.88,4.88 s 2.18,4.88 4.88,4.88 s 4.88,-2.18 4.88,-4.88 V 49.84 h 4.88 V 44.96 h -7.32 z" />
+    </group>
+
+    <!-- Extension badge: crisp dark circular emblem with white ring + puzzle piece icon -->
+    <path
+        android:fillColor="#40000000"
+        android:pathData="M75,62 A15,15 0 1,0 75,92 A15,15 0 1,0 75,62 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M74,60 A14.5,14.5 0 1,0 74,89 A14.5,14.5 0 1,0 74,60 Z" />
+    <path
+        android:fillColor="#14151E"
+        android:pathData="M74,62.2 A12.3,12.3 0 1,0 74,86.8 A12.3,12.3 0 1,0 74,62.2 Z" />
+
+    <!-- Clean Material Extension Puzzle Piece inside badge (scaled to 16x16 centered at 74,74.5) -->
+    <group
+        android:translateX="66.2"
+        android:translateY="66.5"
+        android:scaleX="0.65"
+        android:scaleY="0.65">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M20.5,11H19V7c0,-1.1 -0.9,-2 -2,-2h-4V3.5C13,2.12 11.88,1 10.5,1S8,2.12 8,3.5V5H4c-1.1,0 -1.99,0.9 -1.99,2v3.8H3.5c1.49,0 2.7,1.21 2.7,2.7s-1.21,2.7 -2.7,2.7H2V20c0,1.1 0.9,2 2,2h3.8v-1.5c0,-1.49 1.21,-2.7 2.7,-2.7 1.49,0 2.7,1.21 2.7,2.7V22H17c1.1,0 2,-0.9 2,-2v-4h1.5c1.38,0 2.5,-1.12 2.5,-2.5S21.88,11 20.5,11z" />
+    </group>
+</vector>
