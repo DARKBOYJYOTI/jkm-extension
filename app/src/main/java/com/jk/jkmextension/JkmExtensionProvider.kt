@@ -36,6 +36,20 @@ class JkmExtensionProvider : ContentProvider() {
         return arr.toString()
     }
 
+    private fun serializeAlbums(albums: List<YouTubeMusicClient.AlbumResult>): String {
+        val arr = JSONArray()
+        for (a in albums) {
+            val obj = JSONObject()
+            obj.put("id", a.browseId)
+            obj.put("title", a.title)
+            obj.put("artist", a.artist)
+            obj.put("year", a.year)
+            obj.put("artworkUrl", a.artworkUrl)
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val result = Bundle()
         when (method) {
@@ -52,6 +66,31 @@ class JkmExtensionProvider : ContentProvider() {
                 result.putBoolean("supports_search", true)
                 result.putBoolean("supports_related", true)
                 result.putBoolean("supports_home", true)
+                result.putBoolean("supports_albums", true)
+            }
+            "home_albums" -> {
+                try {
+                    val limit = extras?.getInt("limit", 18)?.coerceIn(4, 30) ?: 18
+                    val albums = YouTubeMusicClient.getOnlineAlbums(limit = limit)
+                    result.putString("albums_json", serializeAlbums(albums))
+                } catch (e: Exception) {
+                    result.putString("albums_json", "[]")
+                    result.putString("error", e.message ?: "Home albums failed")
+                }
+            }
+            "album_tracks" -> {
+                val browseId = arg?.trim().orEmpty()
+                if (browseId.isBlank()) {
+                    result.putString("tracks_json", "[]")
+                    return result
+                }
+                try {
+                    val tracks = YouTubeMusicClient.getAlbumTracks(browseId)
+                    result.putString("tracks_json", serializeTracks(tracks))
+                } catch (e: Exception) {
+                    result.putString("tracks_json", "[]")
+                    result.putString("error", e.message ?: "Album tracks failed")
+                }
             }
             "home_mix" -> {
                 val seedIds = extras?.getStringArrayList("seed_ids").orEmpty()

@@ -130,6 +130,14 @@ object YouTubeMusicClient {
         val artworkUrl: String
     )
 
+    data class AlbumResult(
+        val browseId: String,
+        val title: String,
+        val artist: String,
+        val year: String,
+        val artworkUrl: String
+    )
+
     data class ResolvedAudio(
         val streamUrl: String,
         val fallbackUrl: String?,
@@ -615,6 +623,255 @@ object YouTubeMusicClient {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    /**
+     * Fetches Metrolist-style New Release & Trending online albums from YouTube Music Explore,
+     * falling back to Home if Explore returns fewer items.
+     */
+    fun getOnlineAlbums(limit: Int = 18): List<AlbumResult> {
+        return runBlocking {
+            withTimeoutOrNull(12_000L) {
+                val results = mutableListOf<AlbumResult>()
+                val seenIds = HashSet<String>()
+                fun merge(items: List<AlbumResult>) {
+                    for (item in items) {
+                        if (results.size >= limit) break
+                        if (seenIds.add(item.browseId)) results.add(item)
+                    }
+                }
+                merge(fetchAlbumsFromBrowse("FEmusic_explore", limit))
+                if (results.size < 10) {
+                    merge(fetchAlbumsFromBrowse("FEmusic_home", limit))
+                }
+                results
+            }
+        } ?: emptyList()
+    }
+
+    private suspend fun fetchAlbumsFromBrowse(browseId: String, limit: Int): List<AlbumResult> {
+        return try {
+            val response = innerTube.browse(
+                client = YouTubeClient.WEB_REMIX,
+                browseId = browseId,
+                setLogin = false
+            )
+            if (!response.status.isSuccess()) return emptyList()
+            val body = response.bodyAsText()
+            if (body.isBlank()) return emptyList()
+
+            val root = JSONObject(body)
+            val renderers = mutableListOf<JSONObject>()
+            collectObjectsByKey(root, "musicTwoRowItemRenderer", renderers)
+
+            val results = mutableListOf<AlbumResult>()
+            val seenIds = HashSet<String>()
+            val ignoredLabels = setOf("album", "single", "ep", "explicit", "song", "video", "playlist")
+
+            for (item in renderers) {
+                val browseEndpoint = item.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("browseEndpoint") ?: continue
+                val albumBrowseId = browseEndpoint.optString("browseId").trim()
+                val pageType = browseEndpoint
+                    .optJSONObject("browseEndpointContextSupportedConfigs")
+                    ?.optJSONObject("browseEndpointContextMusicConfig")
+                    ?.optString("pageType")
+                    .orEmpty()
+                val isAlbum = albumBrowseId.startsWith("MPREb_") ||
+                    pageType.equals("MUSIC_PAGE_TYPE_ALBUM", ignoreCase = true)
+                if (!isAlbum || albumBrowseId.isBlank() || !seenIds.add(albumBrowseId)) continue
+
+                val title = extractRunsText(item.optJSONObject("title"))
+                if (title.isBlank()) continue
+
+                val subtitle = extractRunsText(item.optJSONObject("subtitle"))
+                var year = ""
+                val artistParts = mutableListOf<String>()
+                for (raw in subtitle.split("•")) {
+                    val part = raw.trim()
+                    if (part.isEmpty()) continue
+                    if (Regex("^\\d{4}$").matches(part)) {
+                        if (year.isEmpty()) year = part
+                        continue
+                    }
+                    if (part.lowercase(Locale.ROOT) in ignoredLabels) continue
+                    artistParts.add(part)
+                }
+                val artist = artistParts.joinToString(", ").ifBlank { "Various Artists" }
+
+                val thumbs = item.optJSONObject("thumbnailRenderer")
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails")
+                val artworkUrl = pickBestThumbOnly(thumbs)
+
+                results.add(
+                    AlbumResult(
+                        browseId = albumBrowseId,
+                        title = title,
+                        artist = artist,
+                        year = year,
+                        artworkUrl = artworkUrl
+                    )
+                )
+                if (results.size >= limit) break
+            }
+            results
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun pickBestThumbOnly(thumbs: JSONArray?): String {
+        var bestUrl = ""
+        var bestArea = -1
+        if (thumbs != null) {
+            for (i in 0 until thumbs.length()) {
+                val t = thumbs.optJSONObject(i) ?: continue
+                val u = t.optString("url").trim()
+                if (u.isBlank()) continue
+                val area = t.optInt("width", 0) * t.optInt("height", 0)
+                if (area >= bestArea) {
+                    bestArea = area
+                    bestUrl = u
+                }
+            }
+        }
+        return if (bestUrl.isNotBlank()) upgradeThumbnailUrl(bestUrl) else ""
+    }
+
+    /**
+     * Fetches the full tracklist for a YouTube Music album (`MPREb_...`) via InnerTubeX `browse()`.
+     */
+    fun getAlbumTracks(browseId: String, limit: Int = 60): List<TrackResult> {
+        val cleanId = browseId.trim()
+        if (cleanId.isBlank()) return emptyList()
+        return runBlocking {
+            withTimeoutOrNull(12_000L) {
+                try {
+                    val response = innerTube.browse(
+                        client = YouTubeClient.WEB_REMIX,
+                        browseId = cleanId,
+                        setLogin = false
+                    )
+                    if (!response.status.isSuccess()) return@withTimeoutOrNull emptyList()
+                    val body = response.bodyAsText()
+                    if (body.isBlank()) return@withTimeoutOrNull emptyList()
+
+                    val root = JSONObject(body)
+
+                    val headers = mutableListOf<JSONObject>()
+                    collectObjectsByKey(root, "musicResponsiveHeaderRenderer", headers)
+                    if (headers.isEmpty()) {
+                        collectObjectsByKey(root, "musicDetailHeaderRenderer", headers)
+                    }
+                    val header = headers.firstOrNull()
+                    val albumTitle = extractRunsText(header?.optJSONObject("title")).ifBlank { "Online Album" }
+                    val albumArtist = extractRunsText(header?.optJSONObject("straplineTextOne"))
+                        .ifBlank {
+                            extractRunsText(header?.optJSONObject("subtitle"))
+                                .split("•")
+                                .map { it.trim() }
+                                .firstOrNull { p ->
+                                    p.isNotBlank() &&
+                                        !Regex("^\\d{4}$").matches(p) &&
+                                        p.lowercase(Locale.ROOT) !in setOf("album", "single", "ep", "explicit")
+                                }
+                                .orEmpty()
+                        }
+                        .ifBlank { "Unknown Artist" }
+                    val headerThumbs = header?.optJSONObject("thumbnail")
+                        ?.optJSONObject("musicThumbnailRenderer")
+                        ?.optJSONObject("thumbnail")
+                        ?.optJSONArray("thumbnails")
+                    val albumArtUrl = pickBestThumbOnly(headerThumbs)
+
+                    val renderers = mutableListOf<JSONObject>()
+                    collectObjectsByKey(root, "musicResponsiveListItemRenderer", renderers)
+
+                    val results = mutableListOf<TrackResult>()
+                    val seenIds = HashSet<String>()
+                    for (item in renderers) {
+                        val flexCols = item.optJSONArray("flexColumns") ?: continue
+                        val firstColRuns = flexCols.optJSONObject(0)
+                            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                            ?.optJSONObject("text")
+                            ?.optJSONArray("runs")
+
+                        val videoId = item.optJSONObject("playlistItemData")?.optString("videoId")?.trim()
+                            ?.takeIf { it.length == 11 }
+                            ?: firstColRuns?.optJSONObject(0)
+                                ?.optJSONObject("navigationEndpoint")
+                                ?.optJSONObject("watchEndpoint")
+                                ?.optString("videoId")
+                                ?.trim()
+                                ?.takeIf { it.length == 11 }
+                            ?: item.optJSONObject("overlay")
+                                ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+                                ?.optJSONObject("content")
+                                ?.optJSONObject("musicPlayButtonRenderer")
+                                ?.optJSONObject("playNavigationEndpoint")
+                                ?.optJSONObject("watchEndpoint")
+                                ?.optString("videoId")
+                                ?.trim()
+                                ?.takeIf { it.length == 11 }
+                            ?: continue
+
+                        if (!seenIds.add(videoId)) continue
+
+                        val title = extractRunsText(
+                            flexCols.optJSONObject(0)
+                                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                                ?.optJSONObject("text")
+                        )
+                        if (title.isBlank()) continue
+
+                        val subtitle = extractRunsText(
+                            flexCols.optJSONObject(1)
+                                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                                ?.optJSONObject("text")
+                        )
+                        val (parsedArtist, _, subtitleDurationMs) = if (subtitle.isNotBlank()) {
+                            parseSubtitleMetadata(subtitle, albumTitle)
+                        } else {
+                            Triple(albumArtist, albumTitle, 0L)
+                        }
+                        val artist = if (parsedArtist == "Unknown Artist" || parsedArtist.isBlank()) albumArtist else parsedArtist
+
+                        val fixedCols = item.optJSONArray("fixedColumns")
+                        val fixedDurationText = extractRunsText(
+                            fixedCols?.optJSONObject(0)
+                                ?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")
+                                ?.optJSONObject("text")
+                        )
+                        val durationMs = parseDurationMs(fixedDurationText).takeIf { it > 0L } ?: subtitleDurationMs
+
+                        val rowThumbs = item.optJSONObject("thumbnail")
+                            ?.optJSONObject("musicThumbnailRenderer")
+                            ?.optJSONObject("thumbnail")
+                            ?.optJSONArray("thumbnails")
+                        val artworkUrl = pickBestThumbOnly(rowThumbs).ifBlank {
+                            albumArtUrl.ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
+                        }
+
+                        results.add(
+                            TrackResult(
+                                id = "https://music.youtube.com/watch?v=$videoId",
+                                title = title,
+                                artist = artist,
+                                album = albumTitle,
+                                durationMs = durationMs,
+                                artworkUrl = artworkUrl
+                            )
+                        )
+                        if (results.size >= limit) break
+                    }
+                    results
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        } ?: emptyList()
     }
 
     /**
