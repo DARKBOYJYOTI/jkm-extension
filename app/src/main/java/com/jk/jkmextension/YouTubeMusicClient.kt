@@ -148,7 +148,9 @@ object YouTubeMusicClient {
         val fallbackUrl: String?,
         val userAgent: String,
         val durationMs: Long,
-        val artworkUrl: String
+        val artworkUrl: String,
+        val title: String = "",
+        val artist: String = ""
     )
 
     fun warmUp() {
@@ -170,7 +172,7 @@ object YouTubeMusicClient {
         if (Regex("^[A-Za-z0-9_-]{11}$").matches(trimmed)) return trimmed
         val vParam = Regex("[?&]v=([A-Za-z0-9_-]{11})").find(trimmed)?.groupValues?.getOrNull(1)
         if (!vParam.isNullOrBlank()) return vParam
-        val shortMatch = Regex("youtu\\.be/([A-Za-z0-9_-]{11})").find(trimmed)?.groupValues?.getOrNull(1)
+        val shortMatch = Regex("(?:youtu\\.be|youtube\\.com/(?:shorts|live|embed))/([A-Za-z0-9_-]{11})").find(trimmed)?.groupValues?.getOrNull(1)
         return shortMatch?.takeIf { it.isNotBlank() }
     }
 
@@ -1175,7 +1177,9 @@ object YouTubeMusicClient {
             fallbackUrl = null,
             userAgent = userAgent,
             durationMs = durationMs,
-            artworkUrl = bestThumb
+            artworkUrl = bestThumb,
+            title = meta?.title?.trim().orEmpty(),
+            artist = meta?.author?.trim().orEmpty()
         )
     }
 }

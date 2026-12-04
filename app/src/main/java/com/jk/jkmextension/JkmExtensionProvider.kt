@@ -197,6 +197,8 @@ class JkmExtensionProvider : ContentProvider() {
                         result.putString("user_agent", resolved.userAgent)
                         result.putLong("duration_ms", resolved.durationMs)
                         result.putString("artwork_url", resolved.artworkUrl)
+                        if (resolved.title.isNotBlank()) result.putString("title", resolved.title)
+                        if (resolved.artist.isNotBlank()) result.putString("artist", resolved.artist)
                     } else {
                         result.putString("error", "No playable audio stream found")
                     }
