@@ -923,12 +923,15 @@ object YouTubeMusicClient {
 
     /**
      * Fetches curated tracks for a selected YouTube Music Home Mood chip (`FEmusic_home` + `params`).
+     * Some moods (e.g. Workout, Sad, Focus, Sleep) return curated playlists (`VLRDCLAK5uy_...`)
+     * instead of direct track rows; when direct tracks are sparse, we automatically expand the
+     * top mood playlists so every chip returns a full playable list.
      */
     fun getMoodTracks(params: String, limit: Int = 24): List<TrackResult> {
         val cleanParams = params.trim()
         if (cleanParams.isBlank()) return emptyList()
         return runBlocking {
-            withTimeoutOrNull(12_000L) {
+            withTimeoutOrNull(14_000L) {
                 try {
                     val response = innerTube.browse(
                         client = YouTubeClient.WEB_REMIX,
@@ -939,7 +942,51 @@ object YouTubeMusicClient {
                     if (!response.status.isSuccess()) return@withTimeoutOrNull emptyList()
                     val body = response.bodyAsText()
                     if (body.isBlank()) return@withTimeoutOrNull emptyList()
-                    parseResponsiveTracks(JSONObject(body), limit, "YouTube Music")
+                    val root = JSONObject(body)
+
+                    val combined = mutableListOf<TrackResult>()
+                    val seenIds = HashSet<String>()
+                    fun merge(items: List<TrackResult>) {
+                        for (t in items) {
+                            if (combined.size >= limit) break
+                            if (seenIds.add(t.id)) combined.add(t)
+                        }
+                    }
+
+                    merge(parseResponsiveTracks(root, limit, "YouTube Music"))
+
+                    if (combined.size < 14) {
+                        val cards = mutableListOf<JSONObject>()
+                        collectObjectsByKey(root, "musicTwoRowItemRenderer", cards)
+                        val playlistBrowseIds = mutableListOf<String>()
+                        val seenPl = HashSet<String>()
+                        for (card in cards) {
+                            val plId = card.optJSONObject("navigationEndpoint")
+                                ?.optJSONObject("browseEndpoint")
+                                ?.optString("browseId")
+                                ?.trim()
+                                .orEmpty()
+                            if (plId.startsWith("VL") && seenPl.add(plId)) {
+                                playlistBrowseIds.add(plId)
+                                if (playlistBrowseIds.size >= 2) break
+                            }
+                        }
+                        for (plId in playlistBrowseIds) {
+                            if (combined.size >= limit) break
+                            try {
+                                val plResp = innerTube.browse(
+                                    client = YouTubeClient.WEB_REMIX,
+                                    browseId = plId,
+                                    setLogin = false
+                                )
+                                if (!plResp.status.isSuccess()) continue
+                                val plBody = plResp.bodyAsText()
+                                if (plBody.isBlank()) continue
+                                merge(parseResponsiveTracks(JSONObject(plBody), limit, "YouTube Music"))
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    combined
                 } catch (_: Exception) {
                     emptyList()
                 }
