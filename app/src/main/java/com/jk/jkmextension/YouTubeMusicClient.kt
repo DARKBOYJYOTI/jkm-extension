@@ -138,6 +138,11 @@ object YouTubeMusicClient {
         val artworkUrl: String
     )
 
+    data class MoodChipResult(
+        val title: String,
+        val params: String
+    )
+
     data class ResolvedAudio(
         val streamUrl: String,
         val fallbackUrl: String?,
@@ -872,6 +877,179 @@ object YouTubeMusicClient {
                 }
             }
         } ?: emptyList()
+    }
+
+    /**
+     * Fetches YouTube Music's dynamic Home Mood/Activity chips (`Romance`, `Workout`, `Feel good`,
+     * `Energize`, `Party`, `Focus`, etc.), excluding non-music `Podcasts`.
+     */
+    fun getHomeMoodChips(): List<MoodChipResult> {
+        return runBlocking {
+            withTimeoutOrNull(12_000L) {
+                try {
+                    val response = innerTube.browse(
+                        client = YouTubeClient.WEB_REMIX,
+                        browseId = "FEmusic_home",
+                        setLogin = false
+                    )
+                    if (!response.status.isSuccess()) return@withTimeoutOrNull emptyList()
+                    val body = response.bodyAsText()
+                    if (body.isBlank()) return@withTimeoutOrNull emptyList()
+
+                    val root = JSONObject(body)
+                    val renderers = mutableListOf<JSONObject>()
+                    collectObjectsByKey(root, "chipCloudChipRenderer", renderers)
+
+                    val results = mutableListOf<MoodChipResult>()
+                    val seen = HashSet<String>()
+                    for (chip in renderers) {
+                        val title = extractRunsText(chip.optJSONObject("text"))
+                        if (title.isBlank() || title.equals("Podcasts", ignoreCase = true)) continue
+                        val params = chip.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("params")
+                            ?.trim()
+                            .orEmpty()
+                        if (params.isBlank() || !seen.add(title.lowercase(Locale.ROOT))) continue
+                        results.add(MoodChipResult(title = title, params = params))
+                    }
+                    results
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        } ?: emptyList()
+    }
+
+    /**
+     * Fetches curated tracks for a selected YouTube Music Home Mood chip (`FEmusic_home` + `params`).
+     */
+    fun getMoodTracks(params: String, limit: Int = 24): List<TrackResult> {
+        val cleanParams = params.trim()
+        if (cleanParams.isBlank()) return emptyList()
+        return runBlocking {
+            withTimeoutOrNull(12_000L) {
+                try {
+                    val response = innerTube.browse(
+                        client = YouTubeClient.WEB_REMIX,
+                        browseId = "FEmusic_home",
+                        params = cleanParams,
+                        setLogin = false
+                    )
+                    if (!response.status.isSuccess()) return@withTimeoutOrNull emptyList()
+                    val body = response.bodyAsText()
+                    if (body.isBlank()) return@withTimeoutOrNull emptyList()
+                    parseResponsiveTracks(JSONObject(body), limit, "YouTube Music")
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        } ?: emptyList()
+    }
+
+    /**
+     * Fetches regional Trending songs from YouTube Music Charts (`FEmusic_charts`), falling back
+     * to Explore (`FEmusic_explore`) if Charts returns fewer items.
+     */
+    fun getTrendingTracks(limit: Int = 20): List<TrackResult> {
+        return runBlocking {
+            withTimeoutOrNull(12_000L) {
+                val results = mutableListOf<TrackResult>()
+                val seenIds = HashSet<String>()
+                suspend fun pull(browseId: String) {
+                    try {
+                        val response = innerTube.browse(
+                            client = YouTubeClient.WEB_REMIX,
+                            browseId = browseId,
+                            setLogin = false
+                        )
+                        if (!response.status.isSuccess()) return
+                        val body = response.bodyAsText()
+                        if (body.isBlank()) return
+                        for (t in parseResponsiveTracks(JSONObject(body), limit, "Trending")) {
+                            if (results.size >= limit) break
+                            if (seenIds.add(t.id)) results.add(t)
+                        }
+                    } catch (_: Exception) {}
+                }
+                pull("FEmusic_charts")
+                if (results.size < 8) {
+                    pull("FEmusic_explore")
+                }
+                results
+            }
+        } ?: emptyList()
+    }
+
+    private fun parseResponsiveTracks(
+        root: JSONObject,
+        limit: Int,
+        defaultAlbum: String
+    ): List<TrackResult> {
+        val renderers = mutableListOf<JSONObject>()
+        collectObjectsByKey(root, "musicResponsiveListItemRenderer", renderers)
+
+        val results = mutableListOf<TrackResult>()
+        val seenIds = HashSet<String>()
+        for (item in renderers) {
+            val flexCols = item.optJSONArray("flexColumns") ?: continue
+            val firstColRuns = flexCols.optJSONObject(0)
+                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                ?.optJSONObject("text")
+                ?.optJSONArray("runs")
+
+            val videoId = item.optJSONObject("playlistItemData")?.optString("videoId")?.trim()
+                ?.takeIf { it.length == 11 }
+                ?: firstColRuns?.optJSONObject(0)
+                    ?.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("watchEndpoint")
+                    ?.optString("videoId")
+                    ?.trim()
+                    ?.takeIf { it.length == 11 }
+                ?: item.optJSONObject("overlay")
+                    ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+                    ?.optJSONObject("content")
+                    ?.optJSONObject("musicPlayButtonRenderer")
+                    ?.optJSONObject("playNavigationEndpoint")
+                    ?.optJSONObject("watchEndpoint")
+                    ?.optString("videoId")
+                    ?.trim()
+                    ?.takeIf { it.length == 11 }
+                ?: continue
+
+            if (!seenIds.add(videoId)) continue
+
+            val title = extractRunsText(
+                flexCols.optJSONObject(0)
+                    ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                    ?.optJSONObject("text")
+            )
+            if (title.isBlank()) continue
+
+            val subtitle = extractRunsText(
+                flexCols.optJSONObject(1)
+                    ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                    ?.optJSONObject("text")
+            )
+            val (artist, album, durationMs) = parseSubtitleMetadata(subtitle, defaultAlbum)
+            val thumbs = item.optJSONObject("thumbnail")
+                ?.optJSONObject("musicThumbnailRenderer")
+                ?.optJSONObject("thumbnail")
+                ?.optJSONArray("thumbnails")
+            val artworkUrl = pickBestThumbFromArray(thumbs, videoId)
+            results.add(
+                TrackResult(
+                    id = "https://music.youtube.com/watch?v=$videoId",
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    durationMs = durationMs,
+                    artworkUrl = artworkUrl
+                )
+            )
+            if (results.size >= limit) break
+        }
+        return results
     }
 
     /**

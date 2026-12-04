@@ -50,6 +50,17 @@ class JkmExtensionProvider : ContentProvider() {
         return arr.toString()
     }
 
+    private fun serializeMoodChips(chips: List<YouTubeMusicClient.MoodChipResult>): String {
+        val arr = JSONArray()
+        for (c in chips) {
+            val obj = JSONObject()
+            obj.put("title", c.title)
+            obj.put("params", c.params)
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val result = Bundle()
         when (method) {
@@ -67,6 +78,42 @@ class JkmExtensionProvider : ContentProvider() {
                 result.putBoolean("supports_related", true)
                 result.putBoolean("supports_home", true)
                 result.putBoolean("supports_albums", true)
+                result.putBoolean("supports_moods", true)
+                result.putBoolean("supports_trending", true)
+            }
+            "home_mood_chips" -> {
+                try {
+                    val chips = YouTubeMusicClient.getHomeMoodChips()
+                    result.putString("chips_json", serializeMoodChips(chips))
+                } catch (e: Exception) {
+                    result.putString("chips_json", "[]")
+                    result.putString("error", e.message ?: "Home mood chips failed")
+                }
+            }
+            "mood_tracks" -> {
+                val params = arg?.trim().orEmpty()
+                if (params.isBlank()) {
+                    result.putString("tracks_json", "[]")
+                    return result
+                }
+                try {
+                    val limit = extras?.getInt("limit", 24)?.coerceIn(4, 40) ?: 24
+                    val tracks = YouTubeMusicClient.getMoodTracks(params = params, limit = limit)
+                    result.putString("tracks_json", serializeTracks(tracks))
+                } catch (e: Exception) {
+                    result.putString("tracks_json", "[]")
+                    result.putString("error", e.message ?: "Mood tracks failed")
+                }
+            }
+            "trending_tracks" -> {
+                try {
+                    val limit = extras?.getInt("limit", 20)?.coerceIn(4, 30) ?: 20
+                    val tracks = YouTubeMusicClient.getTrendingTracks(limit = limit)
+                    result.putString("tracks_json", serializeTracks(tracks))
+                } catch (e: Exception) {
+                    result.putString("tracks_json", "[]")
+                    result.putString("error", e.message ?: "Trending tracks failed")
+                }
             }
             "home_albums" -> {
                 try {
