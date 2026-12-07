@@ -7,3 +7,7 @@ local.properties
 tmp/
 *.keystore
 *.jks
+
+server-extension/web-ui/node_modules/
+server-extension/src/main/assets/web/
+dist-server/

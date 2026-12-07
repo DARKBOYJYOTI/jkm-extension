@@ -1,0 +1,72 @@
+name: Build Server Extension APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'server-extension/**'
+      - '.github/workflows/build-server.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-server:
+    name: Build Signed JK Media Server Extension APK
+    runs-on: ubuntu-latest
+    env:
+      JK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      JK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      JK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Svelte 5 Web UI
+        working-directory: server-extension/web-ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is not configured for this repository."
+            exit 1
+          fi
+          keystore="$RUNNER_TEMP/jkm-extension-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          echo "JK_KEYSTORE_FILE=$keystore" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build signed server-extension release APK
+        run: ./gradlew --no-daemon :server-extension:assembleRelease
+
+      - name: Stage named APK
+        run: |
+          mkdir -p dist-server
+          cp server-extension/build/outputs/apk/release/server-extension-release.apk dist-server/jk-server-extension-release.apk
+
+      - name: Upload server extension APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jk-server-extension-release
+          path: dist-server/*.apk
+          if-no-files-found: error
+          retention-days: 30

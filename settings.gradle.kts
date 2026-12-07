@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "jkm-extension"
 include(":app")
+include(":server-extension")

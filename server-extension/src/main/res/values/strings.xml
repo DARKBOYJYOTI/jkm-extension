@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JK Media Server</string>
+    <string name="extension_description">Stream your local Music &amp; Videos securely to Desktop &amp; Web browsers over Wi-Fi with a unified Svelte Web UI and REST API.</string>
+</resources>

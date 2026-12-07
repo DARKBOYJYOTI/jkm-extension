@@ -1,0 +1,7 @@
+-keep class com.jk.serverextension.** { *; }
+-dontwarn io.ktor.**
+-dontwarn kotlinx.coroutines.**
+-dontwarn org.slf4j.**
+-dontwarn java.lang.invoke.**
+-keep class io.ktor.server.cio.** { *; }
+-keep class io.ktor.server.engine.** { *; }

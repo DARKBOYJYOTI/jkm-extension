@@ -1,0 +1,623 @@
+package com.jk.serverextension
+
+import android.content.Context
+import android.net.Uri
+import io.ktor.http.ContentType
+import io.ktor.http.Cookie
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.install
+import io.ktor.server.cio.CIO
+import io.ktor.server.cio.CIOApplicationEngine
+import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.plugins.autohead.AutoHeadResponse
+import io.ktor.server.plugins.cors.routing.CORS
+import io.ktor.server.plugins.origin
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.header
+import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondOutputStream
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.routing
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.FileInputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
+
+/**
+ * Embedded Ktor CIO HTTP media server powering both the unified Svelte Web UI and
+ * the versioned `/api/v1/` REST API (ready for future Desktop / TV / Mobile clients).
+ */
+class MediaServerEngine(private val context: Context) {
+
+    private val repo = MediaLibraryRepository(context)
+    private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
+
+    @Volatile var isRunning: Boolean = false
+        private set
+
+    @Volatile var activePort: Int = ServerConfig.DEFAULT_PORT
+        private set
+
+    companion object {
+        private const val SESSION_COOKIE = "jk_session"
+
+        fun getLocalIpAddress(): String {
+            try {
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
+                var fallbackIp: String? = null
+                while (interfaces.hasMoreElements()) {
+                    val iface = interfaces.nextElement()
+                    if (iface.isLoopback || !iface.isUp) continue
+                    val name = iface.name.lowercase()
+                    val isWifiLike = name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("ap")
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (isWifiLike) return ip
+                            if (fallbackIp == null) fallbackIp = ip
+                        }
+                    }
+                }
+                return fallbackIp ?: "127.0.0.1"
+            } catch (_: Throwable) {
+                return "127.0.0.1"
+            }
+        }
+    }
+
+    fun getServerUrl(): String = "http://${getLocalIpAddress()}:$activePort"
+
+    fun start(port: Int) {
+        if (isRunning) return
+        activePort = port.coerceIn(1024, 65535)
+        val instance = embeddedServer(CIO, host = "0.0.0.0", port = activePort) {
+            install(AutoHeadResponse)
+            install(CORS) {
+                anyHost()
+                allowMethod(HttpMethod.Get)
+                allowMethod(HttpMethod.Post)
+                allowMethod(HttpMethod.Options)
+                allowHeader(HttpHeaders.Authorization)
+                allowHeader(HttpHeaders.ContentType)
+                allowHeader(HttpHeaders.Range)
+                exposeHeader(HttpHeaders.ContentRange)
+                exposeHeader(HttpHeaders.AcceptRanges)
+                exposeHeader(HttpHeaders.ContentLength)
+                allowCredentials = true
+            }
+
+            routing {
+                // --- Public Health Endpoint ---
+                get("/api/v1/health") {
+                    applySecurityHeaders(call)
+                    val json = JSONObject().apply {
+                        put("ok", true)
+                        put("name", "JK Media Server")
+                        put("version", BuildConfig.VERSION_NAME)
+                        put("apiVersion", 1)
+                        put("musicEnabled", ServerConfig.isMusicEnabled(context))
+                        put("videoEnabled", ServerConfig.isVideoEnabled(context))
+                        put("hasPermissions", MediaLibraryRepository.hasMediaPermissions(context))
+                    }
+                    call.respondJson(json)
+                }
+
+                // --- Pairing Authentication (6-Digit PIN -> Bearer Token + HttpOnly Cookie) ---
+                post("/api/v1/auth/pair") {
+                    applySecurityHeaders(call)
+                    val bodyText = try { call.receiveText() } catch (_: Throwable) { "{}" }
+                    val req = try { JSONObject(bodyText) } catch (_: Throwable) { JSONObject() }
+                    val pin = req.optString("pin", "").trim()
+                    val deviceName = req.optString("deviceName", "Web Browser").trim()
+                    val clientIp = call.request.origin.remoteAddress
+
+                    when (val res = ServerSecurityManager.pairWithPin(pin, deviceName, clientIp)) {
+                        is ServerSecurityManager.PairResult.RateLimited -> {
+                            call.response.header(HttpHeaders.RetryAfter, res.retryAfterSeconds.toString())
+                            call.respondJson(
+                                JSONObject().apply {
+                                    put("ok", false)
+                                    put("error", "Too many failed attempts. Try again in ${res.retryAfterSeconds}s.")
+                                    put("retryAfter", res.retryAfterSeconds)
+                                },
+                                HttpStatusCode.TooManyRequests
+                            )
+                        }
+                        is ServerSecurityManager.PairResult.InvalidPin -> {
+                            call.respondJson(
+                                JSONObject().apply {
+                                    put("ok", false)
+                                    put("error", "Invalid pairing PIN.")
+                                },
+                                HttpStatusCode.Unauthorized
+                            )
+                        }
+                        is ServerSecurityManager.PairResult.Success -> {
+                            call.response.cookies.append(
+                                Cookie(
+                                    name = SESSION_COOKIE,
+                                    value = res.device.token,
+                                    httpOnly = true,
+                                    path = "/",
+                                    extensions = mapOf("SameSite" to "Strict")
+                                )
+                            )
+                            call.respondJson(
+                                JSONObject().apply {
+                                    put("ok", true)
+                                    put("token", res.device.token)
+                                    put("deviceId", res.device.id)
+                                    put("deviceName", res.device.deviceName)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                get("/api/v1/auth/session") {
+                    applySecurityHeaders(call)
+                    val device = requireAuth(call) ?: return@get
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("authenticated", true)
+                            put("deviceId", device.id)
+                            put("deviceName", device.deviceName)
+                            put("musicEnabled", ServerConfig.isMusicEnabled(context))
+                            put("videoEnabled", ServerConfig.isVideoEnabled(context))
+                            put("serverVersion", BuildConfig.VERSION_NAME)
+                        }
+                    )
+                }
+
+                post("/api/v1/auth/logout") {
+                    applySecurityHeaders(call)
+                    val token = extractToken(call)
+                    ServerSecurityManager.revokeByToken(token)
+                    call.response.cookies.append(
+                        Cookie(
+                            name = SESSION_COOKIE,
+                            value = "",
+                            maxAge = 0,
+                            httpOnly = true,
+                            path = "/",
+                            extensions = mapOf("SameSite" to "Strict")
+                        )
+                    )
+                    call.respondJson(JSONObject().apply { put("ok", true) })
+                }
+
+                // --- Library Summary ---
+                get("/api/v1/library/summary") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val refresh = call.request.queryParameters["refresh"] == "1"
+                    val musicOn = ServerConfig.isMusicEnabled(context)
+                    val videoOn = ServerConfig.isVideoEnabled(context)
+                    val tracks = if (musicOn) repo.getTracks(refresh) else emptyList()
+                    val videos = if (videoOn) repo.getVideos(refresh) else emptyList()
+                    val albums = tracks.map { it.album }.distinct().size
+                    val artists = tracks.map { it.artist }.distinct().size
+                    val folders = videos.map { it.folder }.distinct().size
+
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("musicEnabled", musicOn)
+                            put("videoEnabled", videoOn)
+                            put("trackCount", tracks.size)
+                            put("albumCount", albums)
+                            put("artistCount", artists)
+                            put("videoCount", videos.size)
+                            put("folderCount", folders)
+                            put("recentTracks", repo.tracksToJsonArray(tracks.take(18)))
+                            put("recentVideos", repo.videosToJsonArray(videos.take(12)))
+                        }
+                    )
+                }
+
+                // --- Music API ---
+                get("/api/v1/music/tracks") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isMusicEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("error", "Music sharing is disabled") }, HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val q = call.request.queryParameters["q"]?.trim().orEmpty()
+                    val album = call.request.queryParameters["album"]?.trim().orEmpty()
+                    val artist = call.request.queryParameters["artist"]?.trim().orEmpty()
+                    val refresh = call.request.queryParameters["refresh"] == "1"
+                    var list = repo.getTracks(refresh)
+                    if (album.isNotEmpty()) list = list.filter { it.album.equals(album, ignoreCase = true) }
+                    if (artist.isNotEmpty()) list = list.filter { it.artist.equals(artist, ignoreCase = true) }
+                    if (q.isNotEmpty()) {
+                        list = list.filter {
+                            it.title.contains(q, ignoreCase = true) ||
+                                it.artist.contains(q, ignoreCase = true) ||
+                                it.album.contains(q, ignoreCase = true)
+                        }
+                    }
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("total", list.size)
+                            put("tracks", repo.tracksToJsonArray(list))
+                        }
+                    )
+                }
+
+                get("/api/v1/music/albums") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isMusicEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("albums", JSONArray()) })
+                        return@get
+                    }
+                    val grouped = repo.getTracks().groupBy { it.album }
+                    val arr = JSONArray()
+                    grouped.entries.sortedBy { it.key.lowercase() }.forEach { (albumName, tracks) ->
+                        val first = tracks.first()
+                        arr.put(
+                            JSONObject().apply {
+                                put("name", albumName)
+                                put("artist", first.artist)
+                                put("trackCount", tracks.size)
+                                put("artUrl", "/api/v1/art/audio/${first.id}")
+                            }
+                        )
+                    }
+                    call.respondJson(JSONObject().apply { put("albums", arr) })
+                }
+
+                get("/api/v1/music/artists") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isMusicEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("artists", JSONArray()) })
+                        return@get
+                    }
+                    val grouped = repo.getTracks().groupBy { it.artist }
+                    val arr = JSONArray()
+                    grouped.entries.sortedBy { it.key.lowercase() }.forEach { (artistName, tracks) ->
+                        val first = tracks.first()
+                        arr.put(
+                            JSONObject().apply {
+                                put("name", artistName)
+                                put("trackCount", tracks.size)
+                                put("albumCount", tracks.map { it.album }.distinct().size)
+                                put("artUrl", "/api/v1/art/audio/${first.id}")
+                            }
+                        )
+                    }
+                    call.respondJson(JSONObject().apply { put("artists", arr) })
+                }
+
+                // --- Videos API ---
+                get("/api/v1/videos/folders") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isVideoEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("folders", JSONArray()) })
+                        return@get
+                    }
+                    val grouped = repo.getVideos().groupBy { it.folder }
+                    val arr = JSONArray()
+                    grouped.entries.sortedBy { it.key.lowercase() }.forEach { (folderName, vids) ->
+                        val first = vids.first()
+                        arr.put(
+                            JSONObject().apply {
+                                put("name", folderName)
+                                put("videoCount", vids.size)
+                                put("thumbUrl", "/api/v1/art/video/${first.id}")
+                            }
+                        )
+                    }
+                    call.respondJson(JSONObject().apply { put("folders", arr) })
+                }
+
+                get("/api/v1/videos/list") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isVideoEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("error", "Video sharing is disabled") }, HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val folder = call.request.queryParameters["folder"]?.trim().orEmpty()
+                    val q = call.request.queryParameters["q"]?.trim().orEmpty()
+                    val refresh = call.request.queryParameters["refresh"] == "1"
+                    var list = repo.getVideos(refresh)
+                    if (folder.isNotEmpty()) list = list.filter { it.folder.equals(folder, ignoreCase = true) }
+                    if (q.isNotEmpty()) {
+                        list = list.filter {
+                            it.title.contains(q, ignoreCase = true) ||
+                                it.folder.contains(q, ignoreCase = true)
+                        }
+                    }
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("total", list.size)
+                            put("videos", repo.videosToJsonArray(list))
+                        }
+                    )
+                }
+
+                // --- Devices API ---
+                get("/api/v1/devices") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    call.respondText(
+                        "{\"devices\":${ServerSecurityManager.devicesToJson()}}",
+                        ContentType.Application.Json
+                    )
+                }
+
+                // --- Artwork & Thumbnails ---
+                get("/api/v1/art/audio/{id}") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
+                    val bytes = withContext(Dispatchers.IO) { repo.getAudioArtworkBytes(id) }
+                    if (bytes == null) {
+                        call.respondText("Not Found", status = HttpStatusCode.NotFound)
+                    } else {
+                        call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+                        call.respondBytes(bytes, ContentType.Image.JPEG)
+                    }
+                }
+
+                get("/api/v1/art/video/{id}") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
+                    val bytes = withContext(Dispatchers.IO) { repo.getVideoThumbnailBytes(id) }
+                    if (bytes == null) {
+                        call.respondText("Not Found", status = HttpStatusCode.NotFound)
+                    } else {
+                        call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+                        call.respondBytes(bytes, ContentType.Image.JPEG)
+                    }
+                }
+
+                // --- Subtitles (WebVTT with automatic SRT conversion) ---
+                get("/api/v1/subtitles/video/{id}") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
+                    val vtt = withContext(Dispatchers.IO) { repo.getVideoSubtitleWebVtt(id) }
+                    if (vtt == null) {
+                        call.respondText("Not Found", status = HttpStatusCode.NotFound)
+                    } else {
+                        call.respondText(vtt, ContentType.parse("text/vtt; charset=utf-8"))
+                    }
+                }
+
+                // --- HTTP Range Streaming (RFC 7233 206 Partial Content) ---
+                get("/api/v1/stream/audio/{id}") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isMusicEnabled(context)) {
+                        call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
+                    val track = repo.findTrack(id) ?: return@get call.respondText("Not Found", status = HttpStatusCode.NotFound)
+                    streamContentUriWithRange(call, track.contentUri, track.mimeType, track.sizeBytes)
+                }
+
+                get("/api/v1/stream/video/{id}") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isVideoEnabled(context)) {
+                        call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
+                    val video = repo.findVideo(id) ?: return@get call.respondText("Not Found", status = HttpStatusCode.NotFound)
+                    streamContentUriWithRange(call, video.contentUri, video.mimeType, video.sizeBytes)
+                }
+
+                // --- Static Svelte 5 Web UI (embedded in assets/web/) ---
+                get("/") {
+                    serveWebAsset(call, "index.html")
+                }
+                get("/{path...}") {
+                    val segments = call.parameters.getAll("path").orEmpty()
+                    val joined = segments.joinToString("/")
+                    if (joined.startsWith("api/")) {
+                        call.respondJson(JSONObject().apply { put("error", "Not found") }, HttpStatusCode.NotFound)
+                        return@get
+                    }
+                    // Reject path traversal
+                    if (joined.contains("..") || joined.startsWith("/")) {
+                        call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    if (!serveWebAsset(call, joined)) {
+                        // SPA fallback to index.html
+                        serveWebAsset(call, "index.html")
+                    }
+                }
+            }
+        }
+        instance.start(wait = false)
+        server = instance
+        isRunning = true
+    }
+
+    fun stop() {
+        isRunning = false
+        try {
+            server?.stop(gracePeriodMillis = 300, timeoutMillis = 1000)
+        } catch (_: Throwable) {
+        }
+        server = null
+    }
+
+    private fun applySecurityHeaders(call: ApplicationCall) {
+        call.response.header("X-Content-Type-Options", "nosniff")
+        call.response.header("X-Frame-Options", "DENY")
+        call.response.header("Referrer-Policy", "no-referrer")
+    }
+
+    private fun extractToken(call: ApplicationCall): String? {
+        val authHeader = call.request.headers[HttpHeaders.Authorization]
+        if (!authHeader.isNullOrBlank() && authHeader.startsWith("Bearer ", ignoreCase = true)) {
+            return authHeader.substring(7).trim()
+        }
+        call.request.cookies[SESSION_COOKIE]?.takeIf { it.isNotBlank() }?.let { return it }
+        call.request.queryParameters["token"]?.takeIf { it.isNotBlank() }?.let { return it }
+        return null
+    }
+
+    private suspend fun requireAuth(call: ApplicationCall): ServerSecurityManager.PairedDevice? {
+        val token = extractToken(call)
+        val device = ServerSecurityManager.validateToken(token)
+        if (device == null) {
+            call.respondJson(
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", "Authentication required")
+                },
+                HttpStatusCode.Unauthorized
+            )
+            return null
+        }
+        return device
+    }
+
+    private suspend fun ApplicationCall.respondJson(
+        json: JSONObject,
+        status: HttpStatusCode = HttpStatusCode.OK
+    ) {
+        respondText(json.toString(), ContentType.Application.Json, status)
+    }
+
+    private suspend fun streamContentUriWithRange(
+        call: ApplicationCall,
+        uri: Uri,
+        mimeType: String,
+        fallbackSize: Long
+    ) {
+        val pfd = withContext(Dispatchers.IO) {
+            try {
+                context.contentResolver.openFileDescriptor(uri, "r")
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        if (pfd == null) {
+            call.respondText("Unable to open media", status = HttpStatusCode.NotFound)
+            return
+        }
+
+        val totalLength = pfd.statSize.takeIf { it > 0L } ?: fallbackSize
+        val contentType = try { ContentType.parse(mimeType) } catch (_: Throwable) { ContentType.Application.OctetStream }
+        val rangeHeader = call.request.headers[HttpHeaders.Range]
+
+        var start = 0L
+        var end = (totalLength - 1L).coerceAtLeast(0L)
+        var isPartial = false
+
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=") && totalLength > 0L) {
+            val spec = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
+            val dash = spec.indexOf('-')
+            if (dash >= 0) {
+                val startPart = spec.substring(0, dash).trim()
+                val endPart = spec.substring(dash + 1).trim()
+                if (startPart.isEmpty()) {
+                    val suffix = endPart.toLongOrNull() ?: 0L
+                    start = (totalLength - suffix).coerceAtLeast(0L)
+                    end = totalLength - 1L
+                } else {
+                    start = startPart.toLongOrNull() ?: 0L
+                    end = endPart.toLongOrNull()?.coerceAtMost(totalLength - 1L) ?: (totalLength - 1L)
+                }
+                if (start > end || start >= totalLength) {
+                    try { pfd.close() } catch (_: Throwable) {}
+                    call.response.header(HttpHeaders.ContentRange, "bytes */$totalLength")
+                    call.respondText("Range Not Satisfiable", status = HttpStatusCode.RequestedRangeNotSatisfiable)
+                    return
+                }
+                isPartial = true
+            }
+        }
+
+        val bytesToSend = if (totalLength > 0L) (end - start + 1L) else -1L
+        call.response.header(HttpHeaders.AcceptRanges, "bytes")
+        if (bytesToSend >= 0L) {
+            call.response.header(HttpHeaders.ContentLength, bytesToSend.toString())
+        }
+        if (isPartial) {
+            call.response.header(HttpHeaders.ContentRange, "bytes $start-$end/$totalLength")
+        }
+        val status = if (isPartial) HttpStatusCode.PartialContent else HttpStatusCode.OK
+
+        try {
+            call.respondOutputStream(contentType = contentType, status = status) {
+                withContext(Dispatchers.IO) {
+                    FileInputStream(pfd.fileDescriptor).use { fis ->
+                        if (start > 0L) {
+                            fis.channel.position(start)
+                        }
+                        val buffer = ByteArray(64 * 1024)
+                        var remaining = if (bytesToSend >= 0L) bytesToSend else Long.MAX_VALUE
+                        while (remaining > 0L) {
+                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                            val read = fis.read(buffer, 0, toRead)
+                            if (read <= 0) break
+                            write(buffer, 0, read)
+                            remaining -= read
+                        }
+                        flush()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Client closed connection mid-stream (normal during browser seek)
+        } finally {
+            try { pfd.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private suspend fun serveWebAsset(call: ApplicationCall, relativePath: String): Boolean {
+        val assetPath = "web/${relativePath.trimStart('/')}"
+        val bytes = withContext(Dispatchers.IO) {
+            try {
+                context.assets.open(assetPath).use { it.readBytes() }
+            } catch (_: Throwable) {
+                null
+            }
+        } ?: return false
+
+        applySecurityHeaders(call)
+        val mime = when (relativePath.substringAfterLast('.', "").lowercase()) {
+            "html" -> ContentType.Text.Html
+            "js", "mjs" -> ContentType.Application.JavaScript
+            "css" -> ContentType.Text.CSS
+            "svg" -> ContentType.Image.SVG
+            "png" -> ContentType.Image.PNG
+            "jpg", "jpeg" -> ContentType.Image.JPEG
+            "webp" -> ContentType.parse("image/webp")
+            "json" -> ContentType.Application.Json
+            "woff2" -> ContentType.parse("font/woff2")
+            "ico" -> ContentType.parse("image/x-icon")
+            else -> ContentType.Application.OctetStream
+        }
+        if (relativePath.startsWith("assets/")) {
+            call.response.header(HttpHeaders.CacheControl, "public, max-age=31536000, immutable")
+        } else {
+            call.response.header(HttpHeaders.CacheControl, "no-cache")
+        }
+        call.respondBytes(bytes, mime)
+        return true
+    }
+}

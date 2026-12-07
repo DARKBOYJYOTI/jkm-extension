@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_extension_logo"
+        android:roundIcon="@mipmap/ic_extension_logo"
+        android:label="@string/app_name"
+        android:usesCleartextTraffic="true"
+        android:supportsRtl="true">
+
+        <!-- Discovery marker service queried by JK Music & JK Videos -->
+        <service
+            android:name=".ServerExtensionService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.jk.mediaplayer.MEDIA_SERVER_EXTENSION" />
+            </intent-filter>
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.authority"
+                android:value="com.jk.serverextension.provider" />
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.name"
+                android:value="JK Media Server" />
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.description"
+                android:value="@string/extension_description" />
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.api_version"
+                android:value="1" />
+        </service>
+
+        <!-- Foreground service hosting the embedded Ktor HTTP server & Svelte Web UI -->
+        <service
+            android:name=".MediaServerForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- Exported IPC ContentProvider controlled by JK Music & JK Videos -->
+        <provider
+            android:name=".ServerExtensionProvider"
+            android:authorities="com.jk.serverextension.provider"
+            android:exported="true" />
+
+        <!-- Translucent permission helper launched by JK Media Player on first enable -->
+        <activity
+            android:name=".ServerPermissionActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
+</manifest>
