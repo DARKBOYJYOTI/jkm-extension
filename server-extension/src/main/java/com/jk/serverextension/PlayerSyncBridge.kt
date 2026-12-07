@@ -274,16 +274,6 @@ object PlayerSyncBridge {
                 return true
             }
         }
-        try {
-            val cFile = normalizePath(File(filePath).canonicalPath)
-            for (folder in blacklistedFolders) {
-                val cFolder = normalizePath(File(folder).canonicalPath)
-                if (cFile.equals(cFolder, ignoreCase = true) || cFile.startsWith("$cFolder/", ignoreCase = true)) {
-                    return true
-                }
-            }
-        } catch (_: Throwable) {
-        }
         return false
     }
 }

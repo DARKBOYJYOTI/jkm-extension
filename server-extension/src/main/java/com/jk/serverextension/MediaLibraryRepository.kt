@@ -264,7 +264,7 @@ class MediaLibraryRepository(private val context: Context) {
                     val dateAdded = cursor.getLong(dateCol)
                     val folder = File(path).parentFile?.name?.takeIf { it.isNotBlank() } ?: "Videos"
                     val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
-                    val hasSub = VideoTrackExtractor.findSiblingSubtitleFiles(path).isNotEmpty()
+                    val hasSub = hasQuickSiblingSubtitle(path)
 
                     result.add(
                         VideoEntry(
@@ -361,6 +361,14 @@ class MediaLibraryRepository(private val context: Context) {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun hasQuickSiblingSubtitle(videoPath: String): Boolean {
+        if (videoPath.isBlank()) return false
+        val vf = File(videoPath)
+        val parent = vf.parentFile ?: return false
+        val base = vf.nameWithoutExtension
+        return File(parent, "$base.srt").exists() || File(parent, "$base.vtt").exists()
     }
 
     private fun convertSrtToWebVtt(srt: String): String {

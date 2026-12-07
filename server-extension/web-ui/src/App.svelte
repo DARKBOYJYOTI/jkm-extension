@@ -323,11 +323,11 @@
       const calls = [];
       if (sum.musicEnabled) {
         calls.push(
-          apiFetch(`/api/v1/music/tracks${qs}`).then((r) => (tracks = r.tracks || [])),
+          apiFetch('/api/v1/music/tracks').then((r) => (tracks = r.tracks || [])),
           apiFetch('/api/v1/music/albums').then((r) => (albums = r.albums || [])),
           apiFetch('/api/v1/music/artists').then((r) => (artists = r.artists || [])),
           apiFetch('/api/v1/music/folders').then((r) => (musicFolders = r.folders || [])),
-          loadSyncState(forceRefresh),
+          loadSyncState(false),
           apiFetch('/api/v1/online/status').then((r) => {
             onlineAvailable = !!r.available;
             onlineExtensions = r.extensions || [];
@@ -339,7 +339,7 @@
       }
       if (sum.videoEnabled) {
         calls.push(
-          apiFetch(`/api/v1/videos/list${qs}`).then((r) => (videos = r.videos || [])),
+          apiFetch('/api/v1/videos/list').then((r) => (videos = r.videos || [])),
           apiFetch('/api/v1/videos/folders').then((r) => (videoFolders = r.folders || []))
         );
       }

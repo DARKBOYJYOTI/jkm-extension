@@ -52,11 +52,20 @@ export async function apiFetch(path, options = {}) {
   if (options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(path, {
-    ...options,
-    headers,
-    credentials: 'same-origin'
-  });
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs || 15000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(path, {
+      ...options,
+      headers,
+      credentials: 'same-origin',
+      signal: options.signal || controller.signal
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   const text = await res.text();
   let data = {};
   try {

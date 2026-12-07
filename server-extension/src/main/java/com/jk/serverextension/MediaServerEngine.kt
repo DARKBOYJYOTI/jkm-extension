@@ -219,8 +219,11 @@ class MediaServerEngine(private val context: Context) {
                     val refresh = call.request.queryParameters["refresh"] == "1"
                     val musicOn = ServerConfig.isMusicEnabled(context)
                     val videoOn = ServerConfig.isVideoEnabled(context)
-                    val tracks = if (musicOn) repo.getTracks(refresh) else emptyList()
-                    val videos = if (videoOn) repo.getVideos(refresh) else emptyList()
+                    val (tracks, videos) = withContext(Dispatchers.IO) {
+                        val t = if (musicOn) repo.getTracks(refresh) else emptyList()
+                        val v = if (videoOn) repo.getVideos(false) else emptyList()
+                        t to v
+                    }
                     val albums = tracks.map { it.album }.distinct().size
                     val artists = tracks.map { it.artist }.distinct().size
                     val folders = videos.map { it.folder }.distinct().size
