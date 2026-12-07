@@ -5,7 +5,6 @@
   let { video, onClose } = $props();
 
   let videoEl;
-  let extAudioEl = $state(null);
   let containerEl;
 
   let isPlaying = $state(true);
@@ -31,19 +30,18 @@
   let volHudText = $state('');
   let volHudTimer = null;
 
-  // Audio, Subtitle & Speed menus
+  // Audio, Subtitle & Speed menus + Single-Stream Live fMP4 Remux
   let audioTracks = $state([]);
   let subtitleTracks = $state([]);
   let activeAudioTrackIndex = $state(-1);
   let activeSubtitleId = $state('off');
   let activeMenu = $state(null); // null | 'audio' | 'sub' | 'speed'
-  let useExternalAudio = $state(false);
-  let isLiveAudioStream = $state(false);
-  let extAudioBaseTime = $state(0);
-  let extAudioUrl = $state('');
+  let isRemuxMode = $state(false);
+  let remuxBaseTime = $state(0);
+  let remuxUrl = $state('');
+  let pendingDirectSeek = null;
+  let remuxSeekTimer = null;
   let audioNotice = $state('');
-  let loadingAudioTrack = $state(false);
-  let liveReloadTimer = null;
 
   let copiedToast = $state(false);
   let playbackError = $state('');
@@ -51,7 +49,17 @@
 
   const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-  const seekPct = $derived(duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0);
+  const effectiveVideoSrc = $derived(
+    isRemuxMode && remuxUrl ? remuxUrl : mediaUrl(video.streamUrl)
+  );
+  const totalDuration = $derived(
+    isRemuxMode
+      ? ((video.durationMs || 0) / 1000 || duration || 0)
+      : (duration || (video.durationMs || 0) / 1000)
+  );
+  const seekPct = $derived(
+    totalDuration > 0 ? Math.min(100, Math.max(0, (currentTime / totalDuration) * 100)) : 0
+  );
   const volPct = $derived(muted ? 0 : Math.min(100, Math.max(0, volume * 100)));
   const fitLabel = $derived(fitMode === 'contain' ? 'Fit' : 'Fill');
   const resTag = $derived(resolutionBadge(video.width, video.height));
@@ -67,7 +75,6 @@
     closing = true;
     try {
       videoEl?.pause();
-      extAudioEl?.pause();
     } catch {}
     setTimeout(() => onClose?.(), 150);
   }
@@ -145,80 +152,44 @@
     muted = volume === 0;
     if (videoEl) {
       videoEl.volume = volume;
-      videoEl.muted = useExternalAudio ? true : muted;
-    }
-    if (extAudioEl) {
-      extAudioEl.volume = volume;
-      extAudioEl.muted = muted;
+      videoEl.muted = muted;
     }
     flashVolumeHud(volume * 100);
     showHud = true;
     scheduleHideHud();
   }
 
-  function reloadLiveAudioAt(startSec) {
-    const tr = activeAudioTrack;
-    if (!tr || !isLiveAudioStream) return;
-    if (liveReloadTimer) clearTimeout(liveReloadTimer);
-    liveReloadTimer = setTimeout(() => {
-      const s = Math.max(0, Number(startSec) || 0);
-      extAudioBaseTime = s;
-      const sep = tr.streamUrl.includes('?') ? '&' : '?';
-      extAudioUrl = mediaUrl(`${tr.streamUrl}${sep}start=${s.toFixed(2)}&_t=${Date.now()}`);
-    }, 120);
-  }
-
-  function syncExtAudio(forceSeek = false) {
-    if (!useExternalAudio || !extAudioEl || !videoEl) return;
-    extAudioEl.volume = muted ? 0 : volume;
-    extAudioEl.muted = muted;
-
-    if (isLiveAudioStream) {
-      if (forceSeek) {
-        reloadLiveAudioAt(videoEl.currentTime || 0);
-        return;
-      }
-      const videoPos = videoEl.currentTime || 0;
-      const audioPos = extAudioBaseTime + (extAudioEl.currentTime || 0);
-      const drift = videoPos - audioPos;
-      if (Math.abs(drift) > 1.8) {
-        reloadLiveAudioAt(videoPos);
-        return;
-      } else if (Math.abs(drift) > 0.22) {
-        extAudioEl.playbackRate = Math.max(0.5, Math.min(2, speed * (drift > 0 ? 1.05 : 0.95)));
-      } else {
-        extAudioEl.playbackRate = speed;
-      }
-    } else {
-      extAudioEl.playbackRate = speed;
-      if (forceSeek || Math.abs((extAudioEl.currentTime || 0) - (videoEl.currentTime || 0)) > 0.28) {
-        try {
-          extAudioEl.currentTime = videoEl.currentTime || 0;
-        } catch {}
-      }
+  function switchToRemux(audioIndex, startSec = 0) {
+    if (remuxSeekTimer) {
+      clearTimeout(remuxSeekTimer);
+      remuxSeekTimer = null;
     }
-
-    if (!videoEl.paused && extAudioEl.paused) {
-      extAudioEl.play().catch(() => {});
-    } else if (videoEl.paused && !extAudioEl.paused) {
-      extAudioEl.pause();
-    }
+    const maxDur = totalDuration > 0 ? totalDuration : Infinity;
+    const s = Math.max(0, Math.min(maxDur, Number(startSec) || 0));
+    isRemuxMode = true;
+    remuxBaseTime = s;
+    currentTime = s;
+    playbackError = '';
+    startBufferDebounce();
+    remuxUrl = mediaUrl(
+      `/api/v1/stream/video/${video.id}/remux?audio=${audioIndex}&start=${s.toFixed(2)}&_t=${Date.now()}`
+    );
   }
 
   async function selectAudioTrack(track) {
     if (!track) return;
+    const resumeAt = currentTime || 0;
     activeAudioTrackIndex = track.index;
     activeMenu = null;
     audioNotice = '';
 
     if (track.order === 0 && track.browserSupported) {
-      useExternalAudio = false;
-      isLiveAudioStream = false;
-      extAudioBaseTime = 0;
-      extAudioUrl = '';
-      if (extAudioEl) {
-        extAudioEl.pause();
-        extAudioEl.removeAttribute('src');
+      if (isRemuxMode) {
+        isRemuxMode = false;
+        remuxBaseTime = 0;
+        remuxUrl = '';
+        pendingDirectSeek = resumeAt;
+        startBufferDebounce();
       }
       if (videoEl) {
         videoEl.muted = muted;
@@ -227,28 +198,9 @@
       return;
     }
 
-    // Instant-start live FFmpeg streaming for E-AC3/AC3/DTS/Opus/FLAC (no full-file wait!)
-    const startSec = Math.max(0, videoEl?.currentTime || 0);
-    const liveStream = !track.browserSupported;
-    isLiveAudioStream = liveStream;
-    useExternalAudio = true;
-    extAudioBaseTime = liveStream ? startSec : 0;
-    loadingAudioTrack = false;
-    if (videoEl) videoEl.muted = true;
-
-    const sep = track.streamUrl.includes('?') ? '&' : '?';
-    extAudioUrl = liveStream
-      ? mediaUrl(`${track.streamUrl}${sep}start=${startSec.toFixed(2)}&_t=${Date.now()}`)
-      : mediaUrl(track.streamUrl);
-
-    setTimeout(() => {
-      if (extAudioEl && videoEl && !videoEl.paused) {
-        extAudioEl.volume = muted ? 0 : volume;
-        extAudioEl.muted = muted;
-        extAudioEl.playbackRate = speed;
-        extAudioEl.play().catch(() => {});
-      }
-    }, 80);
+    // Single-stream live fragmented MP4 remux (-c:v copy -c:a aac)
+    // Solves E-AC3/AC3/DTS/TrueHD & dual-audio with 100% lip-sync and zero autoplay blocking
+    switchToRemux(track.index, resumeAt);
   }
 
   function selectSubtitleTrack(subId) {
@@ -267,7 +219,6 @@
   function selectSpeed(val) {
     speed = val;
     if (videoEl) videoEl.playbackRate = speed;
-    if (extAudioEl) extAudioEl.playbackRate = speed;
     activeMenu = null;
     showHud = true;
     scheduleHideHud();
@@ -286,11 +237,9 @@
     if (!videoEl) return;
     if (videoEl.paused) {
       videoEl.play().catch(() => {});
-      if (useExternalAudio) extAudioEl?.play().catch(() => {});
       flashCenterIcon('play');
     } else {
       videoEl.pause();
-      if (useExternalAudio) extAudioEl?.pause();
       flashCenterIcon('pause');
     }
     showHud = true;
@@ -299,20 +248,30 @@
 
   function seekBy(deltaSec) {
     if (!videoEl) return;
-    startBufferDebounce();
-    const next = Math.max(0, Math.min(duration || 0, (videoEl.currentTime || 0) + deltaSec));
-    videoEl.currentTime = next;
+    const maxDur = totalDuration || 0;
+    const next = Math.max(0, Math.min(maxDur, currentTime + deltaSec));
     currentTime = next;
-    syncExtAudio(true);
+    if (isRemuxMode) {
+      switchToRemux(activeAudioTrackIndex, next);
+    } else {
+      startBufferDebounce();
+      videoEl.currentTime = next;
+    }
     showHud = true;
     scheduleHideHud();
   }
 
   function handleSeekInput(e) {
     const v = Number(e.target.value);
-    if (videoEl) videoEl.currentTime = v;
     currentTime = v;
-    syncExtAudio(true);
+    if (isRemuxMode) {
+      if (remuxSeekTimer) clearTimeout(remuxSeekTimer);
+      remuxSeekTimer = setTimeout(() => {
+        switchToRemux(activeAudioTrackIndex, v);
+      }, 180);
+    } else if (videoEl) {
+      videoEl.currentTime = v;
+    }
     showHud = true;
     clearHideTimer();
   }
@@ -323,11 +282,7 @@
     muted = v === 0;
     if (videoEl) {
       videoEl.volume = v;
-      videoEl.muted = useExternalAudio ? true : muted;
-    }
-    if (extAudioEl) {
-      extAudioEl.volume = v;
-      extAudioEl.muted = muted;
+      videoEl.muted = muted;
     }
     showHud = true;
     clearHideTimer();
@@ -335,8 +290,7 @@
 
   function toggleMute() {
     muted = !muted;
-    if (videoEl) videoEl.muted = useExternalAudio ? true : muted;
-    if (extAudioEl) extAudioEl.muted = muted;
+    if (videoEl) videoEl.muted = muted;
     flashVolumeHud(muted ? 0 : volume * 100);
     showHud = true;
     scheduleHideHud();
@@ -390,11 +344,9 @@
       navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
       navigator.mediaSession.setActionHandler('play', () => {
         videoEl?.play().catch(() => {});
-        if (useExternalAudio) extAudioEl?.play().catch(() => {});
       });
       navigator.mediaSession.setActionHandler('pause', () => {
         videoEl?.pause();
-        if (useExternalAudio) extAudioEl?.pause();
       });
       navigator.mediaSession.setActionHandler('seekbackward', () => seekBy(-10));
       navigator.mediaSession.setActionHandler('seekforward', () => seekBy(10));
@@ -422,15 +374,13 @@
       e.preventDefault();
       volume = Number(Math.min(1, (muted ? 0 : volume) + 0.05).toFixed(2));
       muted = false;
-      if (videoEl) { videoEl.volume = volume; videoEl.muted = useExternalAudio; }
-      if (extAudioEl) { extAudioEl.volume = volume; extAudioEl.muted = false; }
+      if (videoEl) { videoEl.volume = volume; videoEl.muted = false; }
       flashVolumeHud(volume * 100);
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       volume = Number(Math.max(0, volume - 0.05).toFixed(2));
       muted = volume === 0;
-      if (videoEl) { videoEl.volume = volume; videoEl.muted = useExternalAudio || muted; }
-      if (extAudioEl) { extAudioEl.volume = volume; extAudioEl.muted = muted; }
+      if (videoEl) { videoEl.volume = volume; videoEl.muted = muted; }
       flashVolumeHud(volume * 100);
     } else if (e.key.toLowerCase() === 'f') {
       toggleFullscreen();
@@ -468,28 +418,12 @@
   onDestroy(() => {
     clearHideTimer();
     clearBufferDebounce();
+    if (remuxSeekTimer) clearTimeout(remuxSeekTimer);
     if (centerIconTimer) clearTimeout(centerIconTimer);
     if (volHudTimer) clearTimeout(volHudTimer);
     window.removeEventListener('keydown', onKeyDown);
   });
 </script>
-
-<!-- Hidden synced external/converted audio track player -->
-{#if useExternalAudio && extAudioUrl}
-  <audio
-    bind:this={extAudioEl}
-    src={extAudioUrl}
-    oncanplay={() => {
-      if (extAudioEl && videoEl && !videoEl.paused) {
-        extAudioEl.volume = muted ? 0 : volume;
-        extAudioEl.muted = muted;
-        extAudioEl.playbackRate = speed;
-        extAudioEl.play().catch(() => {});
-      }
-      if (!isLiveAudioStream) syncExtAudio(true);
-    }}
-  ></audio>
-{/if}
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
@@ -506,41 +440,59 @@
     bind:this={videoEl}
     class="vp-video"
     style="object-fit: {fitMode};"
-    src={mediaUrl(video.streamUrl)}
+    src={effectiveVideoSrc}
     autoplay
     playsinline
-    muted={useExternalAudio ? true : muted}
+    muted={muted}
     onclick={handleVideoCanvasClick}
     ondblclick={toggleFullscreen}
     onplay={() => {
       isPlaying = true;
       clearBufferDebounce();
-      syncExtAudio(false);
       updateVideoMediaSession();
       scheduleHideHud();
     }}
     onpause={() => {
       isPlaying = false;
       clearBufferDebounce();
-      if (useExternalAudio) extAudioEl?.pause();
       updateVideoMediaSession();
       showHud = true;
       clearHideTimer();
     }}
     onwaiting={startBufferDebounce}
     onseeking={startBufferDebounce}
-    onplaying={() => {
+    onplaying={clearBufferDebounce}
+    oncanplay={() => {
       clearBufferDebounce();
-      syncExtAudio(false);
+      if (isPlaying && videoEl?.paused) {
+        videoEl.play().catch(() => {});
+      }
     }}
-    oncanplay={clearBufferDebounce}
     onloadedmetadata={() => {
-      duration = videoEl?.duration || (video.durationMs || 0) / 1000;
+      if (!isRemuxMode) {
+        duration = videoEl?.duration || (video.durationMs || 0) / 1000;
+        if (pendingDirectSeek != null && videoEl) {
+          try {
+            videoEl.currentTime = pendingDirectSeek;
+          } catch {}
+          pendingDirectSeek = null;
+        }
+      } else if (!duration && video.durationMs) {
+        duration = video.durationMs / 1000;
+      }
+      if (videoEl) {
+        videoEl.volume = volume;
+        videoEl.muted = muted;
+        videoEl.playbackRate = speed;
+      }
       updateVideoMediaSession();
     }}
     ontimeupdate={() => {
-      if (!isSeeking) currentTime = videoEl?.currentTime || 0;
-      if (useExternalAudio) syncExtAudio(false);
+      if (!isSeeking) {
+        currentTime = isRemuxMode
+          ? remuxBaseTime + (videoEl?.currentTime || 0)
+          : (videoEl?.currentTime || 0);
+      }
     }}
     onerror={() => {
       clearBufferDebounce();
@@ -583,7 +535,7 @@
     <div class="vp-vol-pill">{volHudText}</div>
   {/if}
 
-  {#if (isBuffering || loadingAudioTrack) && !playbackError}
+  {#if isBuffering && !playbackError}
     <div class="vp-loader">
       <div class="spinner"></div>
     </div>
@@ -715,7 +667,7 @@
         class="jk-slider vp-seek"
         type="range"
         min="0"
-        max={duration || 1}
+        max={totalDuration || 1}
         step="0.25"
         value={currentTime}
         style="--pct: {seekPct}%; --fill: #6366f1; --track-bg: rgba(255,255,255,0.28);"
@@ -729,7 +681,7 @@
         }}
         oninput={handleSeekInput}
       />
-      <span class="tabular time-lbl">{formatTime(duration, true)}</span>
+      <span class="tabular time-lbl">{formatTime(totalDuration, true)}</span>
     </div>
 
     <div class="vp-ctrl-row">

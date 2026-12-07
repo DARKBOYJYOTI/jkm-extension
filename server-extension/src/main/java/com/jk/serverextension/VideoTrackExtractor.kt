@@ -81,6 +81,95 @@ object VideoTrackExtractor {
     }
 
     /**
+     * Starts an instant-start single-stream live Fragmented MP4 remux:
+     * - Copies the original video stream untouched (`-c:v copy`, 0% video CPU)
+     * - Transcodes ONLY the selected audio track (E-AC3/AC3/DTS/Opus/etc.) to stereo AAC 192k
+     * - Streams live fMP4 directly into a named Unix pipe for native `<video>` playback
+     *   with zero autoplay blocking and 100% lip-sync.
+     */
+    fun startLiveRemuxMp4Pipe(
+        context: Context,
+        contentUri: Uri,
+        dataPath: String,
+        audioTrackIndex: Int,
+        startSec: Double
+    ): LiveAudioPipe? {
+        val extractor = MediaExtractor()
+        var audioOrdinal = 0
+        var isHevc = false
+        try {
+            extractor.setDataSource(context, contentUri, null)
+            for (i in 0 until extractor.trackCount) {
+                val m = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.lowercase(Locale.ROOT).orEmpty()
+                if (m.contains("hevc") || m.contains("h265")) {
+                    isHevc = true
+                }
+                if (audioTrackIndex >= 0 && i < audioTrackIndex && m.startsWith("audio/")) {
+                    audioOrdinal++
+                }
+            }
+        } catch (_: Throwable) {
+            audioOrdinal = 0
+        } finally {
+            try { extractor.release() } catch (_: Throwable) {}
+        }
+
+        val inputPath = try {
+            if (dataPath.isNotBlank() && File(dataPath).canRead()) {
+                dataPath
+            } else {
+                FFmpegKitConfig.getSafParameterForRead(context, contentUri)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (inputPath.isNullOrBlank()) return null
+
+        val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context) ?: return null
+        val args = mutableListOf("-y", "-nostdin", "-loglevel", "warning")
+        if (startSec > 0.05) {
+            args.add("-ss")
+            args.add(String.format(Locale.US, "%.2f", startSec))
+        }
+        args.addAll(
+            listOf(
+                "-i", inputPath,
+                "-map", "0:v:0",
+                "-map", "0:a:$audioOrdinal?",
+                "-c:v", "copy"
+            )
+        )
+        if (isHevc) {
+            args.addAll(listOf("-tag:v", "hvc1"))
+        }
+        args.addAll(
+            listOf(
+                "-c:a", "aac",
+                "-ac", "2",
+                "-ar", "48000",
+                "-b:a", "192k",
+                "-max_muxing_queue_size", "1024",
+                "-avoid_negative_ts", "make_zero",
+                "-f", "mp4",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                pipePath
+            )
+        )
+        return try {
+            val session = FFmpegKit.executeWithArgumentsAsync(args.toTypedArray()) { completed ->
+                if (!ReturnCode.isSuccess(completed.returnCode) && !ReturnCode.isCancel(completed.returnCode)) {
+                    android.util.Log.w("JKFFmpeg", "Live remux failed (${completed.returnCode}): ${completed.failStackTrace ?: completed.output}")
+                }
+            }
+            LiveAudioPipe(pipePath, session)
+        } catch (t: Throwable) {
+            android.util.Log.w("JKFFmpeg", "startLiveRemuxMp4Pipe error", t)
+            try { FFmpegKitConfig.closeFFmpegPipe(pipePath) } catch (_: Throwable) {}
+            null
+        }
+    }
+
+    /**
      * Starts an instant-start live FFmpeg transcode (E-AC3/AC3/DTS/TrueHD/Opus/FLAC -> live MP3)
      * into a named Unix pipe so the browser starts playing sound within ~0.5s with zero full-file wait.
      */

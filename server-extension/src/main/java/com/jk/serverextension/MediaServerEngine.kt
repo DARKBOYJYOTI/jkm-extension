@@ -729,6 +729,55 @@ class MediaServerEngine(private val context: Context) {
                     }
                 }
 
+                // --- Single-Stream Live Fragmented MP4 Remux (-c:v copy -c:a aac) for E-AC3/AC3/DTS & Audio Switching ---
+                get("/api/v1/stream/video/{id}/remux") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isVideoEnabled(context)) {
+                        call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
+                    val audioTrackIdx = call.request.queryParameters["audio"]?.toIntOrNull() ?: -1
+                    val startSec = (call.request.queryParameters["start"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+                    val video = repo.findVideo(id) ?: return@get call.respondText("Not Found", status = HttpStatusCode.NotFound)
+
+                    val live = withContext(Dispatchers.IO) {
+                        VideoTrackExtractor.startLiveRemuxMp4Pipe(
+                            context = context,
+                            contentUri = video.contentUri,
+                            dataPath = video.dataPath,
+                            audioTrackIndex = audioTrackIdx,
+                            startSec = startSec
+                        )
+                    }
+                    if (live == null) {
+                        call.respondText("Unable to start live remux", status = HttpStatusCode.UnsupportedMediaType)
+                        return@get
+                    }
+
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    try {
+                        call.respondOutputStream(contentType = ContentType.Video.MP4, status = HttpStatusCode.OK) {
+                            withContext(Dispatchers.IO) {
+                                FileInputStream(live.pipePath).use { fis ->
+                                    val buf = ByteArray(32 * 1024)
+                                    while (true) {
+                                        val read = fis.read(buf)
+                                        if (read <= 0) break
+                                        write(buf, 0, read)
+                                        flush()
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // Browser closed stream (seek / close) — cancel FFmpeg immediately below
+                    } finally {
+                        live.close()
+                    }
+                }
+
                 // --- Live Streaming / Extracted Audio Track for Videos (Instant-start FFmpeg pipe for E-AC3/AC3/DTS!) ---
                 get("/api/v1/stream/video/{id}/audio/{trackIndex}") {
                     applySecurityHeaders(call)
