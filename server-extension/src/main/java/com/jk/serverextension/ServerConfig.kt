@@ -11,6 +11,7 @@ object ServerConfig {
     private const val KEY_VIDEO_ENABLED = "video_enabled"
     private const val KEY_PASS_SALT = "password_salt"
     private const val KEY_PASS_HASH = "password_hash"
+    private const val KEY_PASS_DISPLAY = "password_display"
 
     const val DEFAULT_PORT = 8080
     private const val LEGACY_DEFAULT_PORT = 8096
@@ -71,8 +72,14 @@ object ServerConfig {
             .edit()
             .putString(KEY_PASS_SALT, saltHex)
             .putString(KEY_PASS_HASH, hashHex)
+            .putString(KEY_PASS_DISPLAY, trimmed)
             .apply()
     }
+
+    fun getStoredPasswordForOwner(context: Context): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PASS_DISPLAY, null)
+            .orEmpty()
 
     fun verifyCustomPassword(context: Context, candidate: String): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

@@ -1,14 +1,19 @@
 const TOKEN_KEY = 'jk_media_server_token';
+let memoryToken = '';
 
 export function getStoredToken() {
+  if (memoryToken) return memoryToken;
   try {
-    return localStorage.getItem(TOKEN_KEY) || '';
+    const t = localStorage.getItem(TOKEN_KEY) || '';
+    if (t) memoryToken = t;
+    return t;
   } catch {
-    return '';
+    return memoryToken;
   }
 }
 
 export function setStoredToken(token) {
+  memoryToken = token || '';
   try {
     if (token) localStorage.setItem(TOKEN_KEY, token);
     else localStorage.removeItem(TOKEN_KEY);

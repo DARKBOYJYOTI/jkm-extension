@@ -246,8 +246,11 @@
       if (s.authenticated) {
         sessionInfo = s;
         authenticated = true;
-        await loadAllLibrary(false);
+        checkingAuth = false;
+        loadAllLibrary(false);
+        return;
       } else {
+        setStoredToken('');
         authenticated = false;
       }
     } catch {
@@ -255,6 +258,17 @@
     } finally {
       checkingAuth = false;
     }
+  }
+
+  function handlePaired(res) {
+    sessionInfo = {
+      authenticated: true,
+      deviceId: res?.deviceId || '',
+      deviceName: res?.deviceName || 'Web Browser'
+    };
+    authenticated = true;
+    checkingAuth = false;
+    loadAllLibrary(false);
   }
 
   async function loadOnlineHome(nonce = 0) {
@@ -645,7 +659,7 @@
 {#if checkingAuth}
   <div class="splash"><div class="spinner"></div></div>
 {:else if !authenticated}
-  <PairingScreen onPaired={() => checkSession()} />
+  <PairingScreen onPaired={handlePaired} />
 {:else}
   <div class="shell">
     {#if currentTrack && resolvedTheme === 'dark'}

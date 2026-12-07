@@ -156,7 +156,7 @@ class MediaServerEngine(private val context: Context) {
                                     value = res.device.token,
                                     httpOnly = true,
                                     path = "/",
-                                    extensions = mapOf("SameSite" to "Strict")
+                                    extensions = mapOf("SameSite" to "Lax")
                                 )
                             )
                             call.respondJson(
@@ -173,7 +173,16 @@ class MediaServerEngine(private val context: Context) {
 
                 get("/api/v1/auth/session") {
                     applySecurityHeaders(call)
-                    val device = requireAuth(call) ?: return@get
+                    val token = extractToken(call)
+                    val device = ServerSecurityManager.validateToken(token)
+                    if (device == null) {
+                        call.respondJson(
+                            JSONObject().apply {
+                                put("authenticated", false)
+                            }
+                        )
+                        return@get
+                    }
                     call.respondJson(
                         JSONObject().apply {
                             put("authenticated", true)

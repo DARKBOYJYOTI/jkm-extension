@@ -119,6 +119,7 @@ class ServerExtensionProvider : ContentProvider() {
         putString("local_url", MediaServerForegroundService.getLocalUrl(ctx))
         putInt("port", MediaServerForegroundService.getActivePort(ctx))
         putBoolean("has_password", ServerConfig.hasCustomPassword(ctx))
+        putString("password_preview", ServerConfig.getStoredPasswordForOwner(ctx))
         putBoolean("music_enabled", ServerConfig.isMusicEnabled(ctx))
         putBoolean("video_enabled", ServerConfig.isVideoEnabled(ctx))
         putBoolean("has_permissions", MediaLibraryRepository.hasMediaPermissions(ctx))
