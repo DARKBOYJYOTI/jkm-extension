@@ -1,21 +1,56 @@
-:root {
-  --bg: #08090d;
-  --bg-elev: #11131b;
-  --bg-card: rgba(20, 23, 34, 0.72);
-  --bg-card-hover: rgba(30, 35, 52, 0.88);
+:root,
+html[data-theme='dark'] {
+  --bg: #090a0f;
+  --bg-sidebar: rgba(13, 15, 22, 0.92);
+  --bg-topbar: rgba(9, 10, 15, 0.78);
+  --bg-card: rgba(21, 24, 35, 0.76);
+  --bg-card-hover: rgba(32, 37, 54, 0.92);
+  --bg-row-hover: rgba(255, 255, 255, 0.055);
+  --bg-player: rgba(14, 16, 25, 0.95);
+  --bg-input: rgba(255, 255, 255, 0.06);
   --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-strong: rgba(255, 255, 255, 0.14);
   --text: #f8fafc;
   --text-muted: #94a3b8;
   --text-dim: #64748b;
-  --indigo: #6366f1;
-  --indigo-bright: #818cf8;
-  --rose: #f43f5e;
+  --music: #f43f5e;
+  --music-soft: rgba(244, 63, 94, 0.16);
+  --video: #6366f1;
+  --video-bright: #818cf8;
+  --video-soft: rgba(99, 102, 241, 0.18);
   --green: #22c55e;
+  --track-bg: rgba(255, 255, 255, 0.18);
+  --thumb-bg: #ffffff;
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.28);
   --radius-sm: 10px;
-  --radius-md: 16px;
-  --radius-lg: 22px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
   --font: 'Google Sans Flex', 'Google Sans', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+html[data-theme='light'] {
+  --bg: #f6f7fb;
+  --bg-sidebar: rgba(255, 255, 255, 0.94);
+  --bg-topbar: rgba(246, 247, 251, 0.86);
+  --bg-card: #ffffff;
+  --bg-card-hover: #f1f5f9;
+  --bg-row-hover: rgba(15, 23, 42, 0.05);
+  --bg-player: rgba(255, 255, 255, 0.96);
+  --bg-input: rgba(15, 23, 42, 0.05);
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.15);
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-dim: #64748b;
+  --music: #e11d48;
+  --music-soft: rgba(225, 29, 72, 0.11);
+  --video: #4f46e5;
+  --video-bright: #4f46e5;
+  --video-soft: rgba(79, 70, 229, 0.11);
+  --green: #16a34a;
+  --track-bg: rgba(15, 23, 42, 0.14);
+  --thumb-bg: #0f172a;
+  --shadow-card: 0 1px 4px rgba(15, 23, 42, 0.06);
 }
 
 * {
@@ -36,6 +71,7 @@ body,
   font-optical-sizing: auto;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
+  transition: background-color 0.24s ease, color 0.24s ease;
 }
 
 button,
@@ -63,38 +99,92 @@ button {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: rgba(148, 163, 184, 0.26);
   border-radius: 99px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.4);
+  background: rgba(148, 163, 184, 0.45);
 }
 
-/* Custom sleek range sliders */
+/* Industry-standard Android / Spotify filled range slider */
 input[type='range'].jk-slider {
   -webkit-appearance: none;
   appearance: none;
-  background: transparent;
+  height: 5px;
+  border-radius: 99px;
   cursor: pointer;
-  height: 18px;
+  outline: none;
+  background: linear-gradient(
+    to right,
+    var(--fill, var(--video)) 0%,
+    var(--fill, var(--video)) var(--pct, 0%),
+    var(--track-bg) var(--pct, 0%),
+    var(--track-bg) 100%
+  );
+  transition: height 0.14s ease;
+}
+input[type='range'].jk-slider:hover {
+  height: 6px;
 }
 input[type='range'].jk-slider::-webkit-slider-runnable-track {
-  height: 4px;
+  height: 100%;
   border-radius: 99px;
-  background: rgba(255, 255, 255, 0.18);
+  background: transparent;
 }
 input[type='range'].jk-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
+  appearance: none;
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  background: #ffffff;
-  margin-top: -4.5px;
-  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.45);
-  transition: transform 0.14s ease;
+  background: var(--fill, var(--video));
+  border: 2px solid #ffffff;
+  margin-top: -4px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+  transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 input[type='range'].jk-slider:hover::-webkit-slider-thumb {
   transform: scale(1.18);
+}
+input[type='range'].jk-slider::-moz-range-track {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--track-bg);
+}
+input[type='range'].jk-slider::-moz-range-progress {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--fill, var(--video));
+}
+input[type='range'].jk-slider::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--fill, var(--video));
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+}
+
+/* View entrance animation */
+@keyframes viewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.view-animate {
+  animation: viewEnter 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[data-animations='off'] *,
+html[data-animations='off'] *::before,
+html[data-animations='off'] *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
 }
 
 /* Animated playing equalizer bars */
@@ -109,15 +199,11 @@ input[type='range'].jk-slider:hover::-webkit-slider-thumb {
   display: block;
   width: 3px;
   border-radius: 2px;
-  background: var(--indigo-bright);
+  background: var(--music);
   animation: eqBounce 0.85s ease-in-out infinite alternate;
 }
-.eq-bars span:nth-child(2) {
-  animation-delay: 0.25s;
-}
-.eq-bars span:nth-child(3) {
-  animation-delay: 0.5s;
-}
+.eq-bars span:nth-child(2) { animation-delay: 0.25s; }
+.eq-bars span:nth-child(3) { animation-delay: 0.5s; }
 @keyframes eqBounce {
   0% { height: 4px; }
   100% { height: 14px; }

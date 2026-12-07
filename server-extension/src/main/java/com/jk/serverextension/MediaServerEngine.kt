@@ -40,6 +40,7 @@ class MediaServerEngine(private val context: Context) {
 
     private val repo = MediaLibraryRepository(context)
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
+    private val resolvedStreamCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, OnlineExtensionBridge.ResolvedOnlineStream>>()
 
     @Volatile var isRunning: Boolean = false
         private set
@@ -585,6 +586,65 @@ class MediaServerEngine(private val context: Context) {
             // Client closed connection mid-stream (normal during browser seek)
         } finally {
             try { pfd.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private suspend fun proxyRemoteStreamWithRange(
+        call: ApplicationCall,
+        resolved: OnlineExtensionBridge.ResolvedOnlineStream
+    ) {
+        val rangeHeader = call.request.headers[HttpHeaders.Range]
+        val conn = withContext(Dispatchers.IO) {
+            try {
+                (java.net.URL(resolved.url).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 10_000
+                    readTimeout = 20_000
+                    resolved.headers.forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) setRequestProperty(k, v)
+                    }
+                    if (!rangeHeader.isNullOrBlank()) {
+                        setRequestProperty("Range", rangeHeader)
+                    }
+                    connect()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        if (conn == null) {
+            call.respondText("Upstream stream error", status = HttpStatusCode.BadGateway)
+            return
+        }
+        try {
+            val code = conn.responseCode
+            val contentType = try {
+                ContentType.parse(conn.contentType ?: "audio/mp4")
+            } catch (_: Throwable) {
+                ContentType.Application.OctetStream
+            }
+            conn.getHeaderField("Content-Range")?.let { call.response.header(HttpHeaders.ContentRange, it) }
+            conn.getHeaderField("Content-Length")?.let { call.response.header(HttpHeaders.ContentLength, it) }
+            call.response.header(HttpHeaders.AcceptRanges, "bytes")
+            val status = HttpStatusCode.fromValue(code)
+            call.respondOutputStream(contentType = contentType, status = status) {
+                withContext(Dispatchers.IO) {
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    stream?.use { input ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            write(buf, 0, r)
+                        }
+                        flush()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { conn.disconnect() } catch (_: Throwable) {}
         }
     }
 

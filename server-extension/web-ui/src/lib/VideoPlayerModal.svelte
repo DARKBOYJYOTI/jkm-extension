@@ -12,9 +12,11 @@
   let volume = $state(1);
   let muted = $state(false);
   let speed = $state(1);
-  let fitMode = $state('contain'); // contain | cover | fill
+  let fitMode = $state('contain');
   let showSubtitles = $state(true);
   let showHud = $state(true);
+  let isHoveringHud = $state(false);
+  let isSeeking = $state(false);
   let isBuffering = $state(true);
   let copiedToast = $state(false);
   let playbackError = $state('');
@@ -22,19 +24,42 @@
 
   const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
+  const seekPct = $derived(duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0);
+  const volPct = $derived(muted ? 0 : Math.min(100, Math.max(0, volume * 100)));
+
+  function clearHideTimer() {
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+  }
+
   function scheduleHideHud() {
-    clearTimeout(hideTimer);
-    if (!isPlaying) {
+    clearHideTimer();
+    if (!isPlaying || isHoveringHud || isSeeking) {
       showHud = true;
       return;
     }
     hideTimer = setTimeout(() => {
-      if (isPlaying) showHud = false;
-    }, 3200);
+      if (isPlaying && !isHoveringHud && !isSeeking) {
+        showHud = false;
+      }
+    }, 2800);
   }
 
-  function revealHud() {
+  function handleCanvasMouseMove() {
+    if (!showHud) showHud = true;
+    scheduleHideHud();
+  }
+
+  function handleHudEnter() {
+    isHoveringHud = true;
     showHud = true;
+    clearHideTimer();
+  }
+
+  function handleHudLeave() {
+    isHoveringHud = false;
     scheduleHideHud();
   }
 
@@ -45,7 +70,8 @@
     } else {
       videoEl.pause();
     }
-    revealHud();
+    showHud = true;
+    scheduleHideHud();
   }
 
   function seekBy(deltaSec) {
@@ -53,14 +79,16 @@
     const next = Math.max(0, Math.min(duration || 0, (videoEl.currentTime || 0) + deltaSec));
     videoEl.currentTime = next;
     currentTime = next;
-    revealHud();
+    showHud = true;
+    scheduleHideHud();
   }
 
   function handleSeekInput(e) {
     const v = Number(e.target.value);
     if (videoEl) videoEl.currentTime = v;
     currentTime = v;
-    revealHud();
+    showHud = true;
+    clearHideTimer();
   }
 
   function handleVolumeInput(e) {
@@ -71,25 +99,29 @@
       videoEl.volume = v;
       videoEl.muted = muted;
     }
-    revealHud();
+    showHud = true;
+    clearHideTimer();
   }
 
   function toggleMute() {
     muted = !muted;
     if (videoEl) videoEl.muted = muted;
-    revealHud();
+    showHud = true;
+    scheduleHideHud();
   }
 
   function cycleSpeed() {
     const idx = speeds.indexOf(speed);
     speed = speeds[(idx + 1) % speeds.length];
     if (videoEl) videoEl.playbackRate = speed;
-    revealHud();
+    showHud = true;
+    scheduleHideHud();
   }
 
   function cycleFit() {
     fitMode = fitMode === 'contain' ? 'cover' : fitMode === 'cover' ? 'fill' : 'contain';
-    revealHud();
+    showHud = true;
+    scheduleHideHud();
   }
 
   function toggleSubtitles() {
@@ -99,7 +131,8 @@
         videoEl.textTracks[i].mode = showSubtitles ? 'showing' : 'hidden';
       }
     }
-    revealHud();
+    showHud = true;
+    scheduleHideHud();
   }
 
   async function togglePip() {
@@ -157,7 +190,7 @@
   });
 
   onDestroy(() => {
-    clearTimeout(hideTimer);
+    clearHideTimer();
     window.removeEventListener('keydown', onKeyDown);
   });
 
@@ -168,9 +201,10 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="vp-backdrop"
+  class:cursor-hidden={!showHud}
   bind:this={containerEl}
-  onmousemove={revealHud}
-  ontouchstart={revealHud}
+  onmousemove={handleCanvasMouseMove}
+  ontouchstart={handleCanvasMouseMove}
 >
   <!-- svelte-ignore a11y_media_has_caption -->
   <video
@@ -190,7 +224,7 @@
     onpause={() => {
       isPlaying = false;
       showHud = true;
-      clearTimeout(hideTimer);
+      clearHideTimer();
     }}
     onwaiting={() => (isBuffering = true)}
     onplaying={() => (isBuffering = false)}
@@ -200,11 +234,13 @@
         videoEl.textTracks[0].mode = showSubtitles ? 'showing' : 'hidden';
       }
     }}
-    ontimeupdate={() => (currentTime = videoEl?.currentTime || 0)}
+    ontimeupdate={() => {
+      if (!isSeeking) currentTime = videoEl?.currentTime || 0;
+    }}
     onerror={() => {
       isBuffering = false;
       playbackError =
-        'Browser cannot decode this video codec natively. Use "Copy Stream URL" to play it in VLC / MPV.';
+        'Browser cannot decode this codec natively. Use "Copy Stream URL" to open directly in VLC / MPV.';
     }}
   >
     {#if video.hasSubtitle && video.subtitleUrl}
@@ -228,7 +264,12 @@
   {/if}
 
   <!-- Top HUD -->
-  <div class="vp-top" class:hidden={!showHud}>
+  <div
+    class="vp-top"
+    class:hidden={!showHud}
+    onmouseenter={handleHudEnter}
+    onmouseleave={handleHudLeave}
+  >
     <div class="vp-top-left">
       <button class="vp-icon-btn" onclick={onClose} title="Close (Esc)">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2">
@@ -253,7 +294,12 @@
   </div>
 
   <!-- Bottom HUD -->
-  <div class="vp-bottom" class:hidden={!showHud}>
+  <div
+    class="vp-bottom"
+    class:hidden={!showHud}
+    onmouseenter={handleHudEnter}
+    onmouseleave={handleHudLeave}
+  >
     <div class="vp-seek-row">
       <span class="tabular time-lbl">{formatTime(currentTime, true)}</span>
       <input
@@ -263,6 +309,15 @@
         max={duration || 1}
         step="0.25"
         value={currentTime}
+        style="--pct: {seekPct}%; --fill: #6366f1; --track-bg: rgba(255,255,255,0.24);"
+        onpointerdown={() => {
+          isSeeking = true;
+          clearHideTimer();
+        }}
+        onpointerup={() => {
+          isSeeking = false;
+          scheduleHideHud();
+        }}
         oninput={handleSeekInput}
       />
       <span class="tabular time-lbl">{formatTime(duration, true)}</span>
@@ -273,12 +328,12 @@
         <button class="vp-icon-btn" onclick={() => seekBy(-10)} title="-10s (J)">-10s</button>
         <button class="vp-play-btn" onclick={togglePlay} title="Play/Pause (Space)">
           {#if isPlaying}
-            <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
               <rect x="6" y="4" width="4" height="16" rx="1.5" />
               <rect x="14" y="4" width="4" height="16" rx="1.5" />
             </svg>
           {:else}
-            <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
               <path d="M7 4.5v15l13-7.5z" />
             </svg>
           {/if}
@@ -304,6 +359,7 @@
             max="1"
             step="0.02"
             value={muted ? 0 : volume}
+            style="--pct: {volPct}%; --fill: #6366f1; --track-bg: rgba(255,255,255,0.24);"
             oninput={handleVolumeInput}
           />
         </div>
@@ -334,9 +390,13 @@
     inset: 0;
     z-index: 90;
     background: #000;
+    color: #fff;
     display: flex;
     align-items: center;
     justify-content: center;
+  }
+  .vp-backdrop.cursor-hidden {
+    cursor: none;
   }
   .vp-video {
     width: 100%;
@@ -347,27 +407,26 @@
     position: absolute;
     padding: 18px;
     border-radius: 20px;
-    background: rgba(8, 9, 13, 0.72);
-    border: 1.5px solid var(--indigo);
+    background: rgba(8, 9, 13, 0.74);
+    border: 1.5px solid #6366f1;
   }
   .spinner {
     width: 34px;
     height: 34px;
     border: 3px solid rgba(99, 102, 241, 0.25);
-    border-top-color: var(--indigo-bright);
+    border-top-color: #818cf8;
     border-radius: 50%;
     animation: spin 0.8s linear infinite;
   }
-  @keyframes spin {
-    to { transform: rotate(360deg); }
-  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
   .vp-error {
     position: absolute;
     max-width: 420px;
     padding: 24px;
     border-radius: 20px;
-    background: rgba(17, 19, 27, 0.92);
-    border: 1px solid rgba(244, 63, 94, 0.4);
+    background: rgba(17, 19, 27, 0.94);
+    border: 1px solid rgba(244, 63, 94, 0.45);
     text-align: center;
     display: flex;
     flex-direction: column;
@@ -375,7 +434,7 @@
   }
   .vp-error p {
     font-size: 14px;
-    color: var(--text-muted);
+    color: #cbd5e1;
     line-height: 1.5;
   }
   .vp-top,
@@ -384,7 +443,7 @@
     left: 0;
     right: 0;
     padding: 18px 24px;
-    transition: opacity 0.22s ease, transform 0.22s ease;
+    transition: opacity 0.2s ease;
   }
   .vp-top {
     top: 0;
@@ -392,14 +451,14 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    background: linear-gradient(180deg, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.32), transparent);
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.3), transparent);
   }
   .vp-bottom {
     bottom: 0;
-    background: linear-gradient(0deg, rgba(0, 0, 0, 0.88), rgba(0, 0, 0, 0.45), transparent);
+    background: linear-gradient(0deg, rgba(0, 0, 0, 0.88), rgba(0, 0, 0, 0.42), transparent);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
   }
   .hidden {
     opacity: 0;
@@ -411,9 +470,7 @@
     gap: 12px;
     min-width: 0;
   }
-  .vp-title-wrap {
-    min-width: 0;
-  }
+  .vp-title-wrap { min-width: 0; }
   .vp-title {
     font-size: 16px;
     font-weight: 600;
@@ -426,13 +483,13 @@
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: var(--text-muted);
+    color: #cbd5e1;
     margin-top: 2px;
   }
   .badge {
     padding: 1px 7px;
     border-radius: 6px;
-    background: rgba(99, 102, 241, 0.25);
+    background: rgba(99, 102, 241, 0.3);
     color: #c7d2fe;
     font-size: 11px;
     font-weight: 600;
@@ -442,13 +499,11 @@
     align-items: center;
     gap: 12px;
   }
-  .vp-seek {
-    flex: 1;
-  }
+  .vp-seek { flex: 1; }
   .time-lbl {
     font-size: 12.5px;
-    color: rgba(255, 255, 255, 0.85);
-    min-width: 44px;
+    color: rgba(255, 255, 255, 0.9);
+    min-width: 46px;
   }
   .vp-ctrl-row {
     display: flex;
@@ -467,12 +522,14 @@
     width: 44px;
     height: 44px;
     border-radius: 50%;
-    background: var(--indigo);
+    background: #6366f1;
     color: #fff;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: background-color 0.15s ease;
   }
+  .vp-play-btn:hover { background: #4f46e5; }
   .vp-icon-btn {
     padding: 8px 10px;
     border-radius: 10px;
@@ -482,40 +539,35 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: background-color 0.14s ease;
   }
-  .vp-icon-btn:hover {
-    background: rgba(255, 255, 255, 0.12);
-  }
+  .vp-icon-btn:hover { background: rgba(255, 255, 255, 0.14); }
   .vp-vol {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
   }
-  .vol-slider {
-    width: 84px;
-  }
+  .vol-slider { width: 92px; }
   .vp-chip,
   .vp-pill-btn {
     padding: 6px 12px;
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.1);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     font-size: 12.5px;
     font-weight: 600;
     color: #fff;
+    transition: background-color 0.14s ease;
   }
+  .vp-chip:hover,
+  .vp-pill-btn:hover { background: rgba(255, 255, 255, 0.2); }
   .vp-chip.active,
   .vp-pill-btn.primary {
-    background: var(--indigo);
-    border-color: var(--indigo-bright);
+    background: #6366f1;
+    border-color: #818cf8;
   }
   @media (max-width: 640px) {
-    .vp-vol {
-      display: none;
-    }
-    .vp-top,
-    .vp-bottom {
-      padding: 12px 14px;
-    }
+    .vp-vol { display: none; }
+    .vp-top, .vp-bottom { padding: 12px 14px; }
   }
 </style>
