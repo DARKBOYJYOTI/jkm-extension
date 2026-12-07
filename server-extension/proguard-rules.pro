@@ -5,5 +5,5 @@
 -dontwarn java.lang.invoke.**
 -keep class io.ktor.server.cio.** { *; }
 -keep class io.ktor.server.engine.** { *; }
--keep class com.arthenica.ffmpegkit.** { *; }
--dontwarn com.arthenica.ffmpegkit.**
+-keep class com.antonkarpenko.ffmpegkit.** { *; }
+-dontwarn com.antonkarpenko.ffmpegkit.**
