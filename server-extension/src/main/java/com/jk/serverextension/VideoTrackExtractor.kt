@@ -9,6 +9,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import com.antonkarpenko.ffmpegkit.FFmpegKit
 import com.antonkarpenko.ffmpegkit.FFmpegKitConfig
+import com.antonkarpenko.ffmpegkit.FFmpegSession
 import com.antonkarpenko.ffmpegkit.ReturnCode
 import org.json.JSONArray
 import org.json.JSONObject
@@ -51,6 +52,99 @@ object VideoTrackExtractor {
         val file: File,
         val mimeType: String
     )
+
+    class LiveAudioPipe(
+        val pipePath: String,
+        private val session: FFmpegSession
+    ) {
+        @Volatile private var closed = false
+        fun close() {
+            if (closed) return
+            closed = true
+            try { FFmpegKit.cancel(session.sessionId) } catch (_: Throwable) {}
+            try { FFmpegKitConfig.closeFFmpegPipe(pipePath) } catch (_: Throwable) {}
+        }
+    }
+
+    fun isDirectCopyAudioTrack(context: Context, contentUri: Uri, trackIndex: Int): Boolean {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, contentUri, null)
+            if (trackIndex < 0 || trackIndex >= extractor.trackCount) return false
+            val mime = extractor.getTrackFormat(trackIndex).getString(MediaFormat.KEY_MIME)?.lowercase(Locale.ROOT).orEmpty()
+            mime in MUXER_COPY_AUDIO_MIMES
+        } catch (_: Throwable) {
+            false
+        } finally {
+            try { extractor.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Starts an instant-start live FFmpeg transcode (E-AC3/AC3/DTS/TrueHD/Opus/FLAC -> live MP3)
+     * into a named Unix pipe so the browser starts playing sound within ~0.5s with zero full-file wait.
+     */
+    fun startLiveAudioPipe(
+        context: Context,
+        contentUri: Uri,
+        dataPath: String,
+        trackIndex: Int,
+        startSec: Double
+    ): LiveAudioPipe? {
+        val extractor = MediaExtractor()
+        val audioOrdinal = try {
+            extractor.setDataSource(context, contentUri, null)
+            if (trackIndex < 0 || trackIndex >= extractor.trackCount) return null
+            var ord = 0
+            for (i in 0 until trackIndex) {
+                val m = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.lowercase(Locale.ROOT).orEmpty()
+                if (m.startsWith("audio/")) ord++
+            }
+            ord
+        } catch (_: Throwable) {
+            0
+        } finally {
+            try { extractor.release() } catch (_: Throwable) {}
+        }
+
+        val inputPath = try {
+            if (dataPath.isNotBlank() && File(dataPath).canRead()) {
+                dataPath
+            } else {
+                FFmpegKitConfig.getSafParameterForRead(context, contentUri)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (inputPath.isNullOrBlank()) return null
+
+        val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context) ?: return null
+        val args = mutableListOf("-y", "-nostdin")
+        if (startSec > 0.05) {
+            args.add("-ss")
+            args.add(String.format(Locale.US, "%.2f", startSec))
+        }
+        args.addAll(
+            listOf(
+                "-i", inputPath,
+                "-map", "0:a:$audioOrdinal",
+                "-vn", "-sn", "-dn",
+                "-ac", "2",
+                "-ar", "48000",
+                "-c:a", "libmp3lame",
+                "-b:a", "192k",
+                "-f", "mp3",
+                pipePath
+            )
+        )
+        return try {
+            val session = FFmpegKit.executeWithArgumentsAsync(args.toTypedArray()) { }
+            LiveAudioPipe(pipePath, session)
+        } catch (_: Throwable) {
+            try { FFmpegKitConfig.closeFFmpegPipe(pipePath) } catch (_: Throwable) {}
+            null
+        }
+    }
 
     fun inspectVideoTracks(
         context: Context,

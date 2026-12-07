@@ -729,7 +729,7 @@ class MediaServerEngine(private val context: Context) {
                     }
                 }
 
-                // --- Extracted / Transcoded Audio Track Stream for Videos ---
+                // --- Live Streaming / Extracted Audio Track for Videos (Instant-start FFmpeg pipe for E-AC3/AC3/DTS!) ---
                 get("/api/v1/stream/video/{id}/audio/{trackIndex}") {
                     applySecurityHeaders(call)
                     requireAuth(call) ?: return@get
@@ -739,26 +739,66 @@ class MediaServerEngine(private val context: Context) {
                     }
                     val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
                     val trackIdx = call.parameters["trackIndex"]?.toIntOrNull() ?: return@get call.respondText("Bad track", status = HttpStatusCode.BadRequest)
+                    val startSec = (call.request.queryParameters["start"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
                     val video = repo.findVideo(id) ?: return@get call.respondText("Not Found", status = HttpStatusCode.NotFound)
-                    val extracted = withContext(Dispatchers.IO) {
-                        VideoTrackExtractor.getOrExtractAudioTrack(context, video.id, video.contentUri, video.dataPath, trackIdx)
+
+                    // Fast path for native AAC/MP3 tracks: MediaMuxer remux + full HTTP Range seeking
+                    if (VideoTrackExtractor.isDirectCopyAudioTrack(context, video.contentUri, trackIdx)) {
+                        val extracted = withContext(Dispatchers.IO) {
+                            VideoTrackExtractor.getOrExtractAudioTrack(context, video.id, video.contentUri, video.dataPath, trackIdx)
+                        }
+                        if (extracted != null) {
+                            streamContentUriWithRange(
+                                call,
+                                Uri.fromFile(extracted.file),
+                                extracted.mimeType,
+                                extracted.file.length()
+                            )
+                            return@get
+                        }
                     }
-                    if (extracted == null) {
+
+                    // Instant-start live FFmpeg streaming transcode (E-AC3 / AC3 / DTS / TrueHD / Opus / FLAC -> live MP3)
+                    val live = withContext(Dispatchers.IO) {
+                        VideoTrackExtractor.startLiveAudioPipe(
+                            context = context,
+                            contentUri = video.contentUri,
+                            dataPath = video.dataPath,
+                            trackIndex = trackIdx,
+                            startSec = startSec
+                        )
+                    }
+                    if (live == null) {
                         call.respondJson(
                             JSONObject().apply {
                                 put("ok", false)
-                                put("error", "Audio codec is not supported by Android MediaCodec on this phone. Use Copy Stream URL for VLC / MPV.")
+                                put("error", "Unable to start live audio stream. Use Copy Stream URL for VLC / MPV.")
                             },
                             HttpStatusCode.UnsupportedMediaType
                         )
                         return@get
                     }
-                    streamContentUriWithRange(
-                        call,
-                        Uri.fromFile(extracted.file),
-                        extracted.mimeType,
-                        extracted.file.length()
-                    )
+
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    try {
+                        call.respondOutputStream(contentType = ContentType.Audio.MPEG, status = HttpStatusCode.OK) {
+                            withContext(Dispatchers.IO) {
+                                FileInputStream(live.pipePath).use { fis ->
+                                    val buf = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val read = fis.read(buf)
+                                        if (read <= 0) break
+                                        write(buf, 0, read)
+                                        flush()
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // Browser closed stream (seek / pause / close) — cancel FFmpeg immediately below
+                    } finally {
+                        live.close()
+                    }
                 }
 
                 // --- HTTP Range Streaming (RFC 7233 206 Partial Content) ---

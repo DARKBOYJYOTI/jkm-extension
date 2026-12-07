@@ -38,9 +38,12 @@
   let activeSubtitleId = $state('off');
   let activeMenu = $state(null); // null | 'audio' | 'sub' | 'speed'
   let useExternalAudio = $state(false);
+  let isLiveAudioStream = $state(false);
+  let extAudioBaseTime = $state(0);
   let extAudioUrl = $state('');
   let audioNotice = $state('');
   let loadingAudioTrack = $state(false);
+  let liveReloadTimer = null;
 
   let copiedToast = $state(false);
   let playbackError = $state('');
@@ -153,16 +156,48 @@
     scheduleHideHud();
   }
 
+  function reloadLiveAudioAt(startSec) {
+    const tr = activeAudioTrack;
+    if (!tr || !isLiveAudioStream) return;
+    if (liveReloadTimer) clearTimeout(liveReloadTimer);
+    liveReloadTimer = setTimeout(() => {
+      const s = Math.max(0, Number(startSec) || 0);
+      extAudioBaseTime = s;
+      const sep = tr.streamUrl.includes('?') ? '&' : '?';
+      extAudioUrl = mediaUrl(`${tr.streamUrl}${sep}start=${s.toFixed(2)}&_t=${Date.now()}`);
+    }, 120);
+  }
+
   function syncExtAudio(forceSeek = false) {
     if (!useExternalAudio || !extAudioEl || !videoEl) return;
     extAudioEl.volume = muted ? 0 : volume;
     extAudioEl.muted = muted;
-    extAudioEl.playbackRate = speed;
-    if (forceSeek || Math.abs((extAudioEl.currentTime || 0) - (videoEl.currentTime || 0)) > 0.28) {
-      try {
-        extAudioEl.currentTime = videoEl.currentTime || 0;
-      } catch {}
+
+    if (isLiveAudioStream) {
+      if (forceSeek) {
+        reloadLiveAudioAt(videoEl.currentTime || 0);
+        return;
+      }
+      const videoPos = videoEl.currentTime || 0;
+      const audioPos = extAudioBaseTime + (extAudioEl.currentTime || 0);
+      const drift = videoPos - audioPos;
+      if (Math.abs(drift) > 1.8) {
+        reloadLiveAudioAt(videoPos);
+        return;
+      } else if (Math.abs(drift) > 0.22) {
+        extAudioEl.playbackRate = Math.max(0.5, Math.min(2, speed * (drift > 0 ? 1.05 : 0.95)));
+      } else {
+        extAudioEl.playbackRate = speed;
+      }
+    } else {
+      extAudioEl.playbackRate = speed;
+      if (forceSeek || Math.abs((extAudioEl.currentTime || 0) - (videoEl.currentTime || 0)) > 0.28) {
+        try {
+          extAudioEl.currentTime = videoEl.currentTime || 0;
+        } catch {}
+      }
     }
+
     if (!videoEl.paused && extAudioEl.paused) {
       extAudioEl.play().catch(() => {});
     } else if (videoEl.paused && !extAudioEl.paused) {
@@ -178,6 +213,8 @@
 
     if (track.order === 0 && track.browserSupported) {
       useExternalAudio = false;
+      isLiveAudioStream = false;
+      extAudioBaseTime = 0;
       extAudioUrl = '';
       if (extAudioEl) {
         extAudioEl.pause();
@@ -190,29 +227,28 @@
       return;
     }
 
-    loadingAudioTrack = true;
-    audioNotice = track.browserSupported
-      ? `Switching audio to ${track.label}…`
-      : `Converting ${track.codec} audio for browser…`;
+    // Instant-start live FFmpeg streaming for E-AC3/AC3/DTS/Opus/FLAC (no full-file wait!)
+    const startSec = Math.max(0, videoEl?.currentTime || 0);
+    const liveStream = !track.browserSupported;
+    isLiveAudioStream = liveStream;
+    useExternalAudio = true;
+    extAudioBaseTime = liveStream ? startSec : 0;
+    loadingAudioTrack = false;
+    if (videoEl) videoEl.muted = true;
 
-    const url = mediaUrl(track.streamUrl);
-    try {
-      const probe = await fetch(url, { method: 'HEAD', credentials: 'same-origin' });
-      if (!probe.ok) {
-        audioNotice = `${track.codec} audio cannot be decoded by this phone's MediaCodec. Use "Copy Stream URL" in VLC / MPV.`;
-        loadingAudioTrack = false;
-        return;
+    const sep = track.streamUrl.includes('?') ? '&' : '?';
+    extAudioUrl = liveStream
+      ? mediaUrl(`${track.streamUrl}${sep}start=${startSec.toFixed(2)}&_t=${Date.now()}`)
+      : mediaUrl(track.streamUrl);
+
+    setTimeout(() => {
+      if (extAudioEl && videoEl && !videoEl.paused) {
+        extAudioEl.volume = muted ? 0 : volume;
+        extAudioEl.muted = muted;
+        extAudioEl.playbackRate = speed;
+        extAudioEl.play().catch(() => {});
       }
-      useExternalAudio = true;
-      extAudioUrl = url;
-      if (videoEl) videoEl.muted = true;
-      audioNotice = '';
-      setTimeout(() => syncExtAudio(true), 120);
-    } catch {
-      audioNotice = `Unable to load ${track.label}. Try "Copy Stream URL" in VLC / MPV.`;
-    } finally {
-      loadingAudioTrack = false;
-    }
+    }, 80);
   }
 
   function selectSubtitleTrack(subId) {
@@ -443,7 +479,15 @@
   <audio
     bind:this={extAudioEl}
     src={extAudioUrl}
-    oncanplay={() => syncExtAudio(true)}
+    oncanplay={() => {
+      if (extAudioEl && videoEl && !videoEl.paused) {
+        extAudioEl.volume = muted ? 0 : volume;
+        extAudioEl.muted = muted;
+        extAudioEl.playbackRate = speed;
+        extAudioEl.play().catch(() => {});
+      }
+      if (!isLiveAudioStream) syncExtAudio(true);
+    }}
   ></audio>
 {/if}
 
