@@ -39,6 +39,7 @@
   let isRemuxMode = $state(false);
   let remuxBaseTime = $state(0);
   let remuxUrl = $state('');
+  let tracksReady = $state(false);
   let pendingDirectSeek = null;
   let remuxSeekTimer = null;
   let audioNotice = $state('');
@@ -50,7 +51,7 @@
   const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
   const effectiveVideoSrc = $derived(
-    isRemuxMode && remuxUrl ? remuxUrl : mediaUrl(video.streamUrl)
+    !tracksReady ? '' : (isRemuxMode && remuxUrl ? remuxUrl : mediaUrl(video.streamUrl))
   );
   const totalDuration = $derived(
     isRemuxMode
@@ -409,12 +410,14 @@
         const primary = audioTracks[0];
         activeAudioTrackIndex = primary.index;
         if (!primary.browserSupported) {
-          // Start cleanly from 0 if we just opened the video (<2.5s) to avoid keyframe seek offset
-          const startAt = currentTime < 2.5 ? 0 : currentTime;
-          switchToRemux(primary.index, startAt);
+          switchToRemux(primary.index, 0);
         }
       }
-    } catch {}
+    } catch {
+      // Fallback to direct stream
+    } finally {
+      tracksReady = true;
+    }
   });
 
   onDestroy(() => {
@@ -442,7 +445,7 @@
     bind:this={videoEl}
     class="vp-video"
     style="object-fit: {fitMode};"
-    src={effectiveVideoSrc}
+    src={effectiveVideoSrc || undefined}
     autoplay
     playsinline
     muted={muted}

@@ -43,6 +43,7 @@ class MediaServerEngine(private val context: Context) {
     private val repo = MediaLibraryRepository(context)
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val resolvedStreamCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, OnlineExtensionBridge.ResolvedOnlineStream>>()
+    private val artistArtNegativeCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var cachedOnlineHome: Pair<Long, String>? = null
 
     @Volatile var isRunning: Boolean = false
@@ -307,12 +308,13 @@ class MediaServerEngine(private val context: Context) {
                     val arr = JSONArray()
                     grouped.entries.sortedBy { it.key.lowercase() }.forEach { (artistName, tracks) ->
                         val first = tracks.first()
+                        val encodedArtist = java.net.URLEncoder.encode(artistName, "UTF-8")
                         arr.put(
                             JSONObject().apply {
                                 put("name", artistName)
                                 put("trackCount", tracks.size)
                                 put("albumCount", tracks.map { it.album }.distinct().size)
-                                put("artUrl", "/api/v1/art/audio/${first.id}")
+                                put("artUrl", "/api/v1/art/artist?name=$encodedArtist&fallback=${first.id}")
                             }
                         )
                     }
@@ -694,6 +696,24 @@ class MediaServerEngine(private val context: Context) {
                         call.respondText("Not Found", status = HttpStatusCode.NotFound)
                     } else {
                         call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+                        call.respondBytes(bytes, ContentType.Image.JPEG)
+                    }
+                }
+
+                // --- Web-Fetched Artist Photo (Deezer -> iTunes -> Disk Cache -> Local Album Fallback) ---
+                get("/api/v1/art/artist") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val name = call.request.queryParameters["name"]?.trim().orEmpty()
+                    val fallbackId = call.request.queryParameters["fallback"]?.toLongOrNull()
+                    val bytes = withContext(Dispatchers.IO) {
+                        fetchArtistArtworkBytes(name)
+                            ?: fallbackId?.let { repo.getAudioArtworkBytes(it) }
+                    }
+                    if (bytes == null) {
+                        call.respondText("Not Found", status = HttpStatusCode.NotFound)
+                    } else {
+                        call.response.header(HttpHeaders.CacheControl, "private, max-age=604800")
                         call.respondBytes(bytes, ContentType.Image.JPEG)
                     }
                 }
@@ -1128,5 +1148,121 @@ class MediaServerEngine(private val context: Context) {
         }
         call.respondBytes(bytes, mime)
         return true
+    }
+
+    private fun fetchArtistArtworkBytes(rawArtist: String): ByteArray? {
+        val primary = rawArtist
+            .split(Regex("(?i)\\s*(?:,|&|feat\\.?|ft\\.?|featuring|;|/|\\|)\\s*"))
+            .firstOrNull()
+            ?.trim()
+            .orEmpty()
+        if (primary.isBlank() || primary.equals("<unknown>", ignoreCase = true) ||
+            primary.equals("unknown artist", ignoreCase = true) || primary.equals("unknown", ignoreCase = true)
+        ) {
+            return null
+        }
+
+        val key = primary.lowercase()
+        val cacheDir = java.io.File(context.cacheDir, "artist_art_cache").apply { mkdirs() }
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
+        val cacheFile = java.io.File(cacheDir, "$hash.jpg")
+        if (cacheFile.exists() && cacheFile.length() > 256) {
+            return try { cacheFile.readBytes() } catch (_: Throwable) { null }
+        }
+
+        val now = System.currentTimeMillis()
+        val lastFail = artistArtNegativeCache[key]
+        if (lastFail != null && now - lastFail < 10 * 60 * 1000L) {
+            return null
+        }
+
+        val encoded = java.net.URLEncoder.encode(primary, "UTF-8")
+        var imageUrl: String? = null
+
+        // 1. Deezer public artist search API (real circular artist portraits)
+        try {
+            val deezerText = httpGetText("https://api.deezer.com/search/artist?q=$encoded&limit=1")
+            if (!deezerText.isNullOrBlank()) {
+                val data = JSONObject(deezerText).optJSONArray("data")
+                if (data != null && data.length() > 0) {
+                    val obj = data.getJSONObject(0)
+                    val pic = obj.optString("picture_big").ifBlank { obj.optString("picture_medium") }
+                    if (pic.startsWith("http")) imageUrl = pic
+                }
+            }
+        } catch (_: Throwable) {}
+
+        // 2. Fallback: iTunes artist top album artwork
+        if (imageUrl == null) {
+            try {
+                val itunesText = httpGetText("https://itunes.apple.com/search?term=$encoded&entity=album&limit=1")
+                if (!itunesText.isNullOrBlank()) {
+                    val results = JSONObject(itunesText).optJSONArray("results")
+                    if (results != null && results.length() > 0) {
+                        val art100 = results.getJSONObject(0).optString("artworkUrl100")
+                        if (art100.startsWith("http")) {
+                            imageUrl = art100.replace("100x100bb", "300x300bb")
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        if (imageUrl == null) {
+            artistArtNegativeCache[key] = now
+            return null
+        }
+
+        val imgBytes = httpGetBytes(imageUrl)
+        if (imgBytes != null && imgBytes.size > 256) {
+            try { cacheFile.writeBytes(imgBytes) } catch (_: Throwable) {}
+            artistArtNegativeCache.remove(key)
+            return imgBytes
+        }
+
+        artistArtNegativeCache[key] = now
+        return null
+    }
+
+    private fun httpGetText(urlStr: String): String? {
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 5000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "JKMediaServer/1.0")
+            }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun httpGetBytes(urlStr: String): ByteArray? {
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 6000
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "JKMediaServer/1.0")
+            }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.use { it.readBytes() }
+            } else null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
     }
 }
