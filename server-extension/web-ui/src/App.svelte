@@ -10,6 +10,7 @@
   } from './lib/api.js';
   import PairingScreen from './lib/PairingScreen.svelte';
   import VideoPlayerModal from './lib/VideoPlayerModal.svelte';
+  import OnlineMusicView from './lib/OnlineMusicView.svelte';
 
   const THEME_KEY = 'jk_web_theme';
   const ANIM_KEY = 'jk_web_animations';
@@ -43,10 +44,8 @@
   // Online music extension state
   let onlineAvailable = $state(false);
   let onlineExtensions = $state([]);
-  let onlineQuery = $state('');
-  let onlineTracks = $state([]);
-  let onlineLoading = $state(false);
-  let onlineDebounce = null;
+  let radioLoading = $state(false);
+  let lastRadioSeedKey = '';
 
   // Audio player state
   let audioEl;
@@ -197,26 +196,38 @@
     }
   }
 
-  function scheduleOnlineSearch(q) {
-    onlineQuery = q;
-    clearTimeout(onlineDebounce);
-    const trimmed = q.trim();
-    if (!trimmed) {
-      onlineTracks = [];
-      onlineLoading = false;
-      return;
-    }
-    onlineLoading = true;
-    onlineDebounce = setTimeout(async () => {
-      try {
-        const res = await apiFetch(`/api/v1/online/search?q=${encodeURIComponent(trimmed)}`);
-        onlineTracks = res.tracks || [];
-      } catch {
-        onlineTracks = [];
-      } finally {
-        onlineLoading = false;
+  async function maybePopulateOnlineRadio(seedTrack) {
+    if (!seedTrack?.isOnline || !seedTrack.authority || !seedTrack.trackKey) return;
+    if (radioLoading) return;
+    const seedKey = `${seedTrack.authority}|${seedTrack.trackKey}`;
+    if (seedKey === lastRadioSeedKey && queue.length - currentIndex > 2) return;
+    lastRadioSeedKey = seedKey;
+    radioLoading = true;
+    try {
+      const res = await apiFetch(
+        `/api/v1/online/related?authority=${encodeURIComponent(seedTrack.authority)}&key=${encodeURIComponent(seedTrack.trackKey)}`
+      );
+      const related = res.tracks || [];
+      if (related.length) {
+        const existingIds = new Set(queue.map((t) => t.id));
+        const fresh = related.filter((t) => !existingIds.has(t.id));
+        if (fresh.length) {
+          queue = [...queue, ...fresh];
+        }
       }
-    }, 350);
+    } catch {
+    } finally {
+      radioLoading = false;
+    }
+  }
+
+  function playOnlineTrackWithRadio(track) {
+    if (!track) return;
+    queue = [track];
+    currentIndex = 0;
+    lastRadioSeedKey = '';
+    startCurrentTrack();
+    maybePopulateOnlineRadio(track);
   }
 
   function playFromList(list, index) {
@@ -224,12 +235,15 @@
     queue = [...list];
     currentIndex = Math.max(0, Math.min(index, list.length - 1));
     startCurrentTrack();
+    const active = queue[currentIndex];
+    if (active?.isOnline && queue.length - currentIndex <= 2) {
+      maybePopulateOnlineRadio(active);
+    }
   }
 
   function shufflePlayAll() {
-    const source = musicSubTab === 'online' ? onlineTracks : filteredTracks;
-    if (!source.length) return;
-    const copy = [...source];
+    if (!filteredTracks.length) return;
+    const copy = [...filteredTracks];
     for (let i = copy.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [copy[i], copy[j]] = [copy[j], copy[i]];
@@ -255,6 +269,9 @@
     audioEl.volume = muted ? 0 : volume;
     audioEl.play().catch(() => {});
     updateMediaSession(tr);
+    if (tr.isOnline && queue.length - currentIndex <= 2) {
+      maybePopulateOnlineRadio(tr);
+    }
   }
 
   function updateMediaSession(tr) {
@@ -377,7 +394,6 @@
   });
 
   onDestroy(() => {
-    clearTimeout(onlineDebounce);
     window.removeEventListener('keydown', handleGlobalKey);
   });
 </script>
@@ -500,29 +516,17 @@
           <input
             type="text"
             placeholder={musicSubTab === 'online' && activeTab === 'music'
-              ? 'Search online music via extension…'
+              ? 'Search online music, artists, albums…'
               : 'Search songs, albums, artists, videos…'}
-            value={musicSubTab === 'online' && activeTab === 'music' ? onlineQuery : searchQuery}
-            oninput={(e) => {
-              const v = e.target.value;
-              if (musicSubTab === 'online' && activeTab === 'music') {
-                scheduleOnlineSearch(v);
-              } else {
-                searchQuery = v;
-                if (v.trim() && activeTab === 'home') {
-                  activeTab = summary?.musicEnabled !== false ? 'music' : 'videos';
-                }
+            bind:value={searchQuery}
+            oninput={() => {
+              if (searchQuery.trim() && activeTab === 'home') {
+                activeTab = summary?.musicEnabled !== false ? 'music' : 'videos';
               }
             }}
           />
-          {#if (musicSubTab === 'online' && activeTab === 'music' ? onlineQuery : searchQuery)}
-            <button
-              class="clear-btn"
-              onclick={() => {
-                if (musicSubTab === 'online' && activeTab === 'music') scheduleOnlineSearch('');
-                else searchQuery = '';
-              }}
-            >
+          {#if searchQuery}
+            <button class="clear-btn" aria-label="Clear search" onclick={() => (searchQuery = '')}>
               ✕
             </button>
           {/if}
@@ -648,7 +652,7 @@
                   </button>
                   {#if onlineAvailable}
                     <button class:active={musicSubTab === 'online'} onclick={() => { musicSubTab = 'online'; selectedAlbum = ''; selectedArtist = ''; }}>
-                      Online
+                      Discover Online
                     </button>
                   {/if}
                 </div>
@@ -658,79 +662,22 @@
                       ← Back
                     </button>
                   {/if}
-                  {#if musicSubTab !== 'online' || onlineTracks.length}
+                  {#if musicSubTab !== 'online'}
                     <button class="primary-btn music-bg" onclick={shufflePlayAll}>Shuffle Play</button>
                   {/if}
                 </div>
               </div>
 
               {#if musicSubTab === 'online'}
-                <div class="online-banner">
-                  <div class="online-search-bar">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-                      <circle cx="11" cy="11" r="7" />
-                      <path d="M21 21l-4.35-4.35" stroke-linecap="round" />
-                    </svg>
-                    <input
-                      type="text"
-                      placeholder="Search any song, artist, or album online…"
-                      value={onlineQuery}
-                      oninput={(e) => scheduleOnlineSearch(e.target.value)}
-                    />
-                    {#if onlineLoading}<span class="online-spin"></span>{/if}
-                  </div>
-                  <div class="online-source-note">
-                    Powered by {onlineExtensions.map((e) => e.name).join(', ')} on your phone
-                  </div>
-                </div>
-
-                {#if onlineTracks.length}
-                  <div class="track-list">
-                    {#each onlineTracks as tr, idx (tr.id)}
-                      <div
-                        class="track-row"
-                        class:active={currentTrack?.id === tr.id}
-                        role="button"
-                        tabindex="0"
-                        onclick={() => playFromList(onlineTracks, idx)}
-                        onkeydown={(e) => e.key === 'Enter' && playFromList(onlineTracks, idx)}
-                      >
-                        <div class="tr-idx tabular">
-                          <span class="idx-num">{idx + 1}</span>
-                          <span class="idx-play">▶</span>
-                        </div>
-                        <div class="tr-thumb">
-                          <img src={artSrc(tr.artUrl)} alt="" loading="lazy" onerror={(e) => (e.currentTarget.style.display = 'none')} />
-                          <span>♪</span>
-                        </div>
-                        <div class="tr-meta">
-                          <div class="tr-title">{tr.title}</div>
-                          <div class="tr-sub">{tr.artist}</div>
-                        </div>
-                        <span class="online-pill">{tr.sourceName || 'Online'}</span>
-                        {#if currentTrack?.id === tr.id && isPlaying}
-                          <div class="eq-bars"><span></span><span></span><span></span></div>
-                        {/if}
-                        <span class="tr-dur tabular">{formatTime(tr.durationMs)}</span>
-                        <button
-                          class="tr-add"
-                          title="Add to queue"
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            addToQueue(tr);
-                          }}
-                        >
-                          +
-                        </button>
-                      </div>
-                    {/each}
-                  </div>
-                {:else if onlineQuery.trim() && !onlineLoading}
-                  <div class="empty-msg">No online songs found for "{onlineQuery}".</div>
-                {:else if !onlineQuery.trim()}
-                  <div class="empty-msg">Type a song or artist name above to stream online music directly on your desktop.</div>
-                {/if}
-
+                <OnlineMusicView
+                  extensions={onlineExtensions}
+                  currentTrackId={currentTrack?.id || ''}
+                  {isPlaying}
+                  {searchQuery}
+                  onPlayTrack={playOnlineTrackWithRadio}
+                  onPlayList={playFromList}
+                  onAddToQueue={addToQueue}
+                />
               {:else if musicSubTab === 'albums' && !selectedAlbum}
                 <div class="music-grid">
                   {#each albums as alb}
@@ -922,6 +869,7 @@
                     <button
                       class="toggle-pill"
                       class:on={animationsEnabled}
+                      aria-label="Toggle smooth animations"
                       onclick={() => applyAnimations(!animationsEnabled)}
                     >
                       <span></span>
@@ -1704,54 +1652,6 @@
     font-size: 20px;
     font-weight: 700;
     margin-bottom: 14px;
-  }
-
-  /* Online Search Panel */
-  .online-banner {
-    margin-bottom: 18px;
-    padding: 16px;
-    border-radius: var(--radius-md);
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-  }
-  .online-search-bar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 14px;
-    border-radius: 12px;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    color: var(--text-muted);
-  }
-  .online-search-bar input {
-    flex: 1;
-    background: transparent;
-    border: none;
-    outline: none;
-    font-size: 14.5px;
-    color: var(--text);
-  }
-  .online-spin {
-    width: 16px;
-    height: 16px;
-    border: 2px solid var(--music-soft);
-    border-top-color: var(--music);
-    border-radius: 50%;
-    animation: spin 0.7s linear infinite;
-  }
-  .online-source-note {
-    margin-top: 8px;
-    font-size: 12px;
-    color: var(--text-dim);
-  }
-  .online-pill {
-    padding: 3px 9px;
-    border-radius: 99px;
-    background: var(--music-soft);
-    color: var(--music);
-    font-size: 11px;
-    font-weight: 600;
   }
 
   /* Spotify / JK Music Track Rows */

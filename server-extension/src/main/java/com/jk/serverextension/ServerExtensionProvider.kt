@@ -38,9 +38,19 @@ class ServerExtensionProvider : ContentProvider() {
                         putBoolean("needs_permission", true)
                     }
                 } else {
-                    MediaServerForegroundService.startServer(ctx)
-                    buildStatusBundle(ctx).apply {
-                        putBoolean("running", true)
+                    try {
+                        MediaServerForegroundService.startServer(ctx)
+                        buildStatusBundle(ctx).apply {
+                            putBoolean("running", true)
+                        }
+                    } catch (_: Throwable) {
+                        // Android 12+ throws ForegroundServiceStartNotAllowedException when
+                        // startForegroundService() is called from a ContentProvider without a
+                        // foreground Activity. Delegate cleanly to ServerPermissionActivity
+                        // which runs in foreground, starts the FGS, and finishes immediately.
+                        buildStatusBundle(ctx).apply {
+                            putBoolean("needs_permission", true)
+                        }
                     }
                 }
             }

@@ -351,6 +351,116 @@ class MediaServerEngine(private val context: Context) {
                     )
                 }
 
+                // --- Online Music Extension Bridge API (YouTube Music / JKM Extension) ---
+                get("/api/v1/online/status") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val exts = OnlineExtensionBridge.discoverMusicExtensions(context)
+                    val arr = JSONArray()
+                    exts.forEach { e ->
+                        arr.put(JSONObject().apply {
+                            put("authority", e.authority)
+                            put("name", e.name)
+                        })
+                    }
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("available", exts.isNotEmpty() && ServerConfig.isMusicEnabled(context))
+                            put("extensions", arr)
+                        }
+                    )
+                }
+
+                get("/api/v1/online/home") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isMusicEnabled(context)) {
+                        call.respondJson(JSONObject())
+                        return@get
+                    }
+                    val nonce = call.request.queryParameters["nonce"]?.toIntOrNull() ?: 0
+                    val quickPicks = OnlineExtensionBridge.getHomeMix(context, nonce)
+                    val moodChips = OnlineExtensionBridge.getMoodChips(context)
+                    val trending = OnlineExtensionBridge.getTrendingTracks(context)
+                    val albums = OnlineExtensionBridge.getHomeAlbums(context)
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("quickPicks", quickPicks)
+                            put("moodChips", moodChips)
+                            put("trending", trending)
+                            put("albums", albums)
+                        }
+                    )
+                }
+
+                get("/api/v1/online/mood") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val params = call.request.queryParameters["params"]?.trim().orEmpty()
+                    val tracks = OnlineExtensionBridge.getMoodTracks(context, params)
+                    call.respondJson(JSONObject().apply { put("tracks", tracks) })
+                }
+
+                get("/api/v1/online/album") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val id = call.request.queryParameters["id"]?.trim().orEmpty()
+                    val tracks = OnlineExtensionBridge.getAlbumTracks(context, id)
+                    call.respondJson(JSONObject().apply { put("tracks", tracks) })
+                }
+
+                get("/api/v1/online/related") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val authority = call.request.queryParameters["authority"]?.trim().orEmpty()
+                    val key = call.request.queryParameters["key"]?.trim().orEmpty()
+                    val tracks = OnlineExtensionBridge.getRelatedTracks(context, authority, key)
+                    call.respondJson(JSONObject().apply { put("tracks", tracks) })
+                }
+
+                get("/api/v1/online/search") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isMusicEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("tracks", JSONArray()) })
+                        return@get
+                    }
+                    val q = call.request.queryParameters["q"]?.trim().orEmpty()
+                    val tracks = OnlineExtensionBridge.searchOnline(context, q)
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("total", tracks.length())
+                            put("tracks", tracks)
+                        }
+                    )
+                }
+
+                get("/api/v1/online/stream") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isMusicEnabled(context)) {
+                        call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val authority = call.request.queryParameters["authority"]?.trim().orEmpty()
+                    val key = call.request.queryParameters["key"]?.trim().orEmpty()
+                    if (authority.isEmpty() || key.isEmpty()) {
+                        call.respondText("Missing params", status = HttpStatusCode.BadRequest)
+                        return@get
+                    }
+                    val cacheKey = "$authority|$key"
+                    val now = System.currentTimeMillis()
+                    val cached = resolvedStreamCache[cacheKey]?.takeIf { now - it.first < 15 * 60_000L }?.second
+                    val resolved = cached ?: OnlineExtensionBridge.resolveOnlineStream(context, authority, key)?.also {
+                        resolvedStreamCache[cacheKey] = now to it
+                    }
+                    if (resolved == null) {
+                        call.respondText("Unable to resolve online stream", status = HttpStatusCode.BadGateway)
+                        return@get
+                    }
+                    proxyRemoteStreamWithRange(call, resolved)
+                }
+
                 // --- Devices API ---
                 get("/api/v1/devices") {
                     applySecurityHeaders(call)
