@@ -25,6 +25,8 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -41,6 +43,7 @@ class MediaServerEngine(private val context: Context) {
     private val repo = MediaLibraryRepository(context)
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val resolvedStreamCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, OnlineExtensionBridge.ResolvedOnlineStream>>()
+    @Volatile private var cachedOnlineHome: Pair<Long, String>? = null
 
     @Volatile var isRunning: Boolean = false
         private set
@@ -371,6 +374,28 @@ class MediaServerEngine(private val context: Context) {
                     )
                 }
 
+                get("/api/v1/music/folders") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isMusicEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("folders", JSONArray()) })
+                        return@get
+                    }
+                    val grouped = repo.getTracks().groupBy { it.folder }
+                    val arr = JSONArray()
+                    grouped.entries.sortedByDescending { it.value.size }.forEach { (folderName, tracks) ->
+                        val first = tracks.first()
+                        arr.put(
+                            JSONObject().apply {
+                                put("name", folderName)
+                                put("trackCount", tracks.size)
+                                put("artUrl", "/api/v1/art/audio/${first.id}")
+                            }
+                        )
+                    }
+                    call.respondJson(JSONObject().apply { put("folders", arr) })
+                }
+
                 get("/api/v1/online/home") {
                     applySecurityHeaders(call)
                     requireAuth(call) ?: return@get
@@ -379,18 +404,29 @@ class MediaServerEngine(private val context: Context) {
                         return@get
                     }
                     val nonce = call.request.queryParameters["nonce"]?.toIntOrNull() ?: 0
-                    val quickPicks = OnlineExtensionBridge.getHomeMix(context, nonce)
-                    val moodChips = OnlineExtensionBridge.getMoodChips(context)
-                    val trending = OnlineExtensionBridge.getTrendingTracks(context)
-                    val albums = OnlineExtensionBridge.getHomeAlbums(context)
-                    call.respondJson(
-                        JSONObject().apply {
-                            put("quickPicks", quickPicks)
-                            put("moodChips", moodChips)
-                            put("trending", trending)
-                            put("albums", albums)
+                    val now = System.currentTimeMillis()
+                    if (nonce == 0) {
+                        cachedOnlineHome?.takeIf { now - it.first < 10 * 60_000L }?.let {
+                            call.respondText(it.second, ContentType.Application.Json)
+                            return@get
                         }
-                    )
+                    }
+                    val payload = coroutineScope {
+                        val quickPicksDef = async { OnlineExtensionBridge.getHomeMix(context, nonce) }
+                        val moodChipsDef = async { OnlineExtensionBridge.getMoodChips(context) }
+                        val trendingDef = async { OnlineExtensionBridge.getTrendingTracks(context) }
+                        val albumsDef = async { OnlineExtensionBridge.getHomeAlbums(context) }
+                        JSONObject().apply {
+                            put("quickPicks", quickPicksDef.await())
+                            put("moodChips", moodChipsDef.await())
+                            put("trending", trendingDef.await())
+                            put("albums", albumsDef.await())
+                        }.toString()
+                    }
+                    if (nonce == 0) {
+                        cachedOnlineHome = now to payload
+                    }
+                    call.respondText(payload, ContentType.Application.Json)
                 }
 
                 get("/api/v1/online/mood") {
