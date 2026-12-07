@@ -10,11 +10,13 @@
   } from './lib/api.js';
   import PairingScreen from './lib/PairingScreen.svelte';
   import VideoPlayerModal from './lib/VideoPlayerModal.svelte';
+  import VideoViewSortModal from './lib/VideoViewSortModal.svelte';
   import MediaImage from './lib/MediaImage.svelte';
   import NowPlayingOverlay from './lib/NowPlayingOverlay.svelte';
 
   const THEME_KEY = 'jk_web_theme';
   const ANIM_KEY = 'jk_web_animations';
+  const VS_PREFS_KEY = 'jk_web_video_view_sort';
 
   let checkingAuth = $state(true);
   let authenticated = $state(false);
@@ -27,10 +29,18 @@
 
   // Navigation
   let activeTab = $state('music'); // music | videos | settings
-  let musicCollectionView = $state(null); // null (Home) | { title, subtitle, artUrl, isOnline?, kind?, tracks }
+  let musicCollectionView = $state(null); // null | { title, subtitle, artUrl, isOnline?, kind?, showArt?, tracks }
+  let musicBrowseAll = $state(null); // null | 'albums' | 'artists' | 'playlists' | 'folders'
   let videoSubTab = $state('folders'); // folders | all
   let selectedVideoFolder = $state('');
-  let searchQuery = $state('');
+  let musicSearchQuery = $state('');
+  let videoSearchQuery = $state('');
+
+  // Video View & Sort Preferences (Global + per-folder)
+  let showViewSortModal = $state(false);
+  let videoPrefsMap = $state({
+    __global__: { viewMode: 'grid', sortBy: 'name', sortAsc: true }
+  });
 
   // Local Library
   let summary = $state(null);
@@ -43,7 +53,7 @@
   let devices = $state([]);
   let loadingData = $state(false);
 
-  // Device-Synced Collections (Two-way sync with JK Media Player on phone)
+  // Device-Synced Collections
   let deviceSynced = $state(false);
   let likedTracks = $state([]);
   let recentlyPlayed = $state([]);
@@ -64,7 +74,7 @@
   let loadingMood = $state(false);
   let loadingOnlineAlbum = $state(false);
 
-  // Unified Online Search
+  // Music Online Search
   let onlineSearchTracks = $state([]);
   let searchingOnline = $state(false);
   let searchTimer = null;
@@ -88,6 +98,13 @@
   let lastRadioSeedKey = '';
   let sessionRestoredOnce = false;
 
+  // YouTube Music Smart Progress Bar Hover State
+  let progressHitEl = $state(null);
+  let progressHovering = $state(false);
+  let progressDragging = $state(false);
+  let hoverPct = $state(0);
+  let hoverTimeSec = $state(0);
+
   // Video Player Modal
   let activeVideo = $state(null);
 
@@ -102,18 +119,53 @@
     safeDuration > 0 ? Math.min(100, Math.max(0, (currentTime / safeDuration) * 100)) : 0
   );
   const audioVolPct = $derived(muted ? 0 : Math.min(100, Math.max(0, volume * 100)));
-
   const likedIds = $derived(new Set(likedTracks.map((t) => String(t.id))));
 
   const topAlbums = $derived(
-    [...albums].sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0)).slice(0, 14)
+    [...albums].sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0)).slice(0, 12)
   );
   const topArtists = $derived(
-    [...artists].sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0)).slice(0, 14)
+    [...artists].sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0)).slice(0, 12)
   );
 
+  const currentVideoScopeKey = $derived(
+    selectedVideoFolder ? `folder:${selectedVideoFolder}` : videoSubTab === 'all' ? 'all_videos' : 'folders'
+  );
+  const currentVideoScopeLabel = $derived(
+    selectedVideoFolder || (videoSubTab === 'all' ? 'All Videos' : 'Folders')
+  );
+  const activeVideoPref = $derived(
+    videoPrefsMap[currentVideoScopeKey] || videoPrefsMap.__global__ || { viewMode: 'grid', sortBy: 'name', sortAsc: true }
+  );
+
+  const showHeaderBack = $derived(
+    (activeTab === 'music' && (!!musicCollectionView || !!musicBrowseAll || !!activeMood || !!musicSearchQuery.trim())) ||
+      (activeTab === 'videos' && (!!selectedVideoFolder || !!videoSearchQuery.trim()))
+  );
+
+  function handleHeaderBack() {
+    if (activeTab === 'music') {
+      if (musicSearchQuery.trim()) {
+        musicSearchQuery = '';
+      } else if (musicCollectionView) {
+        musicCollectionView = null;
+      } else if (musicBrowseAll) {
+        musicBrowseAll = null;
+      } else if (activeMood) {
+        activeMood = null;
+        moodTracks = [];
+      }
+    } else if (activeTab === 'videos') {
+      if (videoSearchQuery.trim()) {
+        videoSearchQuery = '';
+      } else if (selectedVideoFolder) {
+        selectedVideoFolder = '';
+      }
+    }
+  }
+
   const localSearchTracks = $derived.by(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = musicSearchQuery.trim().toLowerCase();
     if (!q) return [];
     return tracks
       .filter(
@@ -122,20 +174,56 @@
           t.artist.toLowerCase().includes(q) ||
           t.album.toLowerCase().includes(q)
       )
-      .slice(0, 40);
+      .slice(0, 50);
   });
 
-  const filteredVideos = $derived.by(() => {
-    let list = videos;
+  const sortedVideoFolders = $derived.by(() => {
+    const q = videoSearchQuery.trim().toLowerCase();
+    let list = [...videoFolders];
+    if (q) list = list.filter((f) => f.name.toLowerCase().includes(q));
+    const { sortBy, sortAsc } = activeVideoPref;
+    list.sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === 'size') cmp = (a.videoCount || 0) - (b.videoCount || 0);
+      else cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      return sortAsc ? cmp : -cmp;
+    });
+    return list;
+  });
+
+  const filteredSortedVideos = $derived.by(() => {
+    let list = [...videos];
     if (selectedVideoFolder) list = list.filter((v) => v.folder === selectedVideoFolder);
-    const q = searchQuery.trim().toLowerCase();
+    const q = videoSearchQuery.trim().toLowerCase();
     if (q) {
       list = list.filter(
         (v) => v.title.toLowerCase().includes(q) || v.folder.toLowerCase().includes(q)
       );
     }
+    const { sortBy, sortAsc } = activeVideoPref;
+    list.sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === 'date') cmp = (a.dateAdded || 0) - (b.dateAdded || 0);
+      else if (sortBy === 'size') cmp = (a.sizeBytes || 0) - (b.sizeBytes || 0);
+      else cmp = a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
+      return sortAsc ? cmp : -cmp;
+    });
     return list;
   });
+
+  function applyVideoViewSort({ viewMode, sortBy, sortAsc, applyToFolderOnly }) {
+    const next = { ...videoPrefsMap };
+    const pref = { viewMode, sortBy, sortAsc };
+    if (applyToFolderOnly) {
+      next[currentVideoScopeKey] = pref;
+    } else {
+      next.__global__ = pref;
+      next[currentVideoScopeKey] = pref;
+    }
+    videoPrefsMap = next;
+    try { localStorage.setItem(VS_PREFS_KEY, JSON.stringify(next)); } catch {}
+    showViewSortModal = false;
+  }
 
   function closeNowPlaying() {
     if (!showNowPlaying || closingNowPlaying) return;
@@ -156,6 +244,38 @@
       closingNowPlaying = false;
       showNowPlaying = true;
     }
+  }
+
+  // YouTube Music Smart Progress Bar interactions (hover preview + expanded hit zone)
+  function computeProgressFromClientX(clientX) {
+    if (!progressHitEl) return { pct: 0, sec: 0 };
+    const rect = progressHitEl.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return { pct: ratio * 100, sec: ratio * (safeDuration || 0) };
+  }
+
+  function handleProgressMove(e) {
+    const { pct, sec } = computeProgressFromClientX(e.clientX);
+    hoverPct = pct;
+    hoverTimeSec = sec;
+    if (progressDragging) {
+      seekAudio(sec);
+    }
+  }
+
+  function handleProgressDown(e) {
+    progressDragging = true;
+    progressHovering = true;
+    const { pct, sec } = computeProgressFromClientX(e.clientX);
+    hoverPct = pct;
+    hoverTimeSec = sec;
+    seekAudio(sec);
+    e.currentTarget?.setPointerCapture?.(e.pointerId);
+  }
+
+  function handleProgressUp(e) {
+    progressDragging = false;
+    e.currentTarget?.releasePointerCapture?.(e.pointerId);
   }
 
   function trackSyncPayload(tr) {
@@ -296,7 +416,6 @@
       lastAdded = s.lastAdded || [];
       devicePlaylists = s.playlists || [];
 
-      // Restore phone's Last Played track & queue into the player bar on initial load (paused)
       if (!sessionRestoredOnce && !currentTrack && s.lastPlayed?.queue?.length) {
         sessionRestoredOnce = true;
         queue = s.lastPlayed.queue;
@@ -381,6 +500,7 @@
       artUrl: alb.artworkUrl,
       isOnline: true,
       kind: 'ONLINE ALBUM',
+      showArt: true,
       tracks: []
     };
     try {
@@ -392,15 +512,15 @@
     }
   }
 
-  function openLocalCollection(title, subtitle, list, artUrl = '', kind = 'PLAYLIST') {
-    musicCollectionView = { title, subtitle, artUrl, isOnline: false, kind, tracks: list };
+  function openLocalCollection(title, subtitle, list, artUrl = '', kind = 'PLAYLIST', showArt = false) {
+    musicCollectionView = { title, subtitle, artUrl, isOnline: false, kind, showArt, tracks: list };
   }
 
-  // Unified search: automatically queries Online extension when user types
+  // Music-only Online Search effect
   $effect(() => {
-    const q = searchQuery.trim();
+    const q = musicSearchQuery.trim();
     clearTimeout(searchTimer);
-    if (!q || !onlineAvailable || !authenticated) {
+    if (!q || !onlineAvailable || !authenticated || activeTab !== 'music') {
       onlineSearchTracks = [];
       searchingOnline = false;
       return;
@@ -514,6 +634,8 @@
       navigator.mediaSession.setActionHandler('pause', () => audioEl?.pause());
       navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
       navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
+      navigator.mediaSession.setActionHandler('seekbackward', null);
+      navigator.mediaSession.setActionHandler('seekforward', null);
     } catch {}
   }
 
@@ -583,6 +705,11 @@
     activeVideo = vid;
   }
 
+  function closeVideo() {
+    activeVideo = null;
+    if (currentTrack) updateMediaSession(currentTrack);
+  }
+
   async function logout() {
     try { await apiFetch('/api/v1/auth/logout', { method: 'POST' }); } catch {}
     setStoredToken('');
@@ -600,32 +727,43 @@
       e.preventDefault();
       toggleAudioPlay();
     } else if (e.key === 'ArrowRight' && currentTrack) {
+      e.preventDefault();
       seekAudio(Math.min(safeDuration || 0, currentTime + 10));
     } else if (e.key === 'ArrowLeft' && currentTrack) {
+      e.preventDefault();
       seekAudio(Math.max(0, currentTime - 10));
     } else if (e.key.toLowerCase() === 'm' && currentTrack && audioEl) {
       muted = !muted;
       audioEl.muted = muted;
     } else if (e.key === 'Escape') {
-      closeNowPlaying();
+      if (showViewSortModal) showViewSortModal = false;
+      else closeNowPlaying();
     }
+  }
+
+  function handleContextMenu(e) {
+    e.preventDefault();
   }
 
   onMount(() => {
     try {
       applyTheme(localStorage.getItem(THEME_KEY) || 'dark');
       applyAnimations(localStorage.getItem(ANIM_KEY) !== 'off');
+      const savedVs = JSON.parse(localStorage.getItem(VS_PREFS_KEY) || 'null');
+      if (savedVs && typeof savedVs === 'object') videoPrefsMap = savedVs;
     } catch {
       applyTheme('dark');
       applyAnimations(true);
     }
     checkSession();
     window.addEventListener('keydown', handleGlobalKey);
+    window.addEventListener('contextmenu', handleContextMenu);
   });
 
   onDestroy(() => {
     clearTimeout(searchTimer);
     window.removeEventListener('keydown', handleGlobalKey);
+    window.removeEventListener('contextmenu', handleContextMenu);
   });
 </script>
 
@@ -662,11 +800,11 @@
   <PairingScreen onPaired={handlePaired} />
 {:else}
   <div class="shell">
-    {#if currentTrack && resolvedTheme === 'dark'}
+    {#if currentTrack && resolvedTheme === 'dark' && activeTab !== 'settings'}
       <div class="ambient-bg" style="background-image: url('{artSrc(currentTrack.artUrl)}')"></div>
     {/if}
 
-    <!-- Clean Desktop / Tablet Sidebar (Always visible even when Big Player is open!) -->
+    <!-- Clean Desktop / Tablet Sidebar -->
     <aside class="sidebar">
       <div class="logo-row">
         <svg viewBox="0 0 64 64" width="32" height="32">
@@ -693,7 +831,9 @@
             onclick={() => {
               activeTab = 'music';
               musicCollectionView = null;
-              searchQuery = '';
+              musicBrowseAll = null;
+              activeMood = null;
+              musicSearchQuery = '';
               closeNowPlaying();
             }}
           >
@@ -714,7 +854,7 @@
             onclick={() => {
               activeTab = 'videos';
               selectedVideoFolder = '';
-              searchQuery = '';
+              videoSearchQuery = '';
               closeNowPlaying();
             }}
           >
@@ -746,64 +886,123 @@
 
     <!-- Main Workspace -->
     <main class="main">
+      <!-- 3-Column Header: Left Back Button | Centered Separate Search | Right Sync -->
       <header class="topbar">
-        <div class="search-box">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="11" cy="11" r="7" />
-            <path d="M21 21l-4.35-4.35" stroke-linecap="round" />
-          </svg>
-          <input
-            type="text"
-            placeholder={onlineAvailable
-              ? 'Search local & online songs, albums, artists, videos…'
-              : 'Search songs, albums, artists, videos…'}
-            bind:value={searchQuery}
-            onfocus={() => closeNowPlaying()}
-          />
-          {#if searchingOnline}<span class="mini-spin"></span>{/if}
-          {#if searchQuery}
-            <button class="clear-btn" aria-label="Clear search" onclick={() => (searchQuery = '')}>✕</button>
+        <div class="topbar-left">
+          {#if showHeaderBack}
+            <button class="header-back-btn" onclick={handleHeaderBack} aria-label="Go back">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M19 12H5M12 19l-7-7 7-7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>Back</span>
+            </button>
           {/if}
         </div>
 
-        <button
-          class="top-icon-btn"
-          onclick={() => applyTheme(resolvedTheme === 'dark' ? 'light' : 'dark')}
-          title="Toggle Dark / Light Mode"
-          aria-label="Toggle theme"
-        >
-          {resolvedTheme === 'dark' ? '☀' : '☾'}
-        </button>
+        <div class="topbar-center">
+          {#if activeTab === 'music'}
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M21 21l-4.35-4.35" stroke-linecap="round" />
+              </svg>
+              <input
+                type="text"
+                placeholder={onlineAvailable ? 'Search local & online music…' : 'Search songs, albums, artists…'}
+                bind:value={musicSearchQuery}
+                onfocus={() => closeNowPlaying()}
+              />
+              {#if searchingOnline}<span class="mini-spin"></span>{/if}
+              {#if musicSearchQuery}
+                <button class="clear-btn" aria-label="Clear search" onclick={() => (musicSearchQuery = '')}>✕</button>
+              {/if}
+            </div>
+          {:else if activeTab === 'videos'}
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M21 21l-4.35-4.35" stroke-linecap="round" />
+              </svg>
+              <input
+                type="text"
+                placeholder="Search videos & folders…"
+                bind:value={videoSearchQuery}
+              />
+              {#if videoSearchQuery}
+                <button class="clear-btn" aria-label="Clear search" onclick={() => (videoSearchQuery = '')}>✕</button>
+              {/if}
+            </div>
+          {/if}
+        </div>
 
-        <button class="refresh-btn" onclick={() => loadAllLibrary(true)} disabled={loadingData}>
-          {loadingData ? 'Syncing…' : 'Sync'}
-        </button>
+        <div class="topbar-right">
+          <button class="refresh-btn" onclick={() => loadAllLibrary(true)} disabled={loadingData}>
+            {loadingData ? 'Syncing…' : 'Sync'}
+          </button>
+        </div>
       </header>
 
       <div class="content">
-        {#if searchQuery.trim()}
-          <!-- UNIFIED SEARCH (Online 🌐 + Local Songs + Videos) -->
-          <div class="view-animate search-results">
-            {#if onlineAvailable}
-              <section class="section first">
-                <div class="sec-head">
-                  <h2><span class="globe-badge">🌐</span> Online Music</h2>
-                  {#if searchingOnline}<span class="mini-spin"></span>{/if}
-                </div>
-                {#if onlineSearchTracks.length}
+        {#if activeTab === 'music'}
+          {#if musicSearchQuery.trim()}
+            <!-- MUSIC-ONLY SEARCH (Online 🌐 + Local Songs) -->
+            <div class="search-results">
+              {#if onlineAvailable}
+                <section class="section first">
+                  <div class="sec-head">
+                    <h2><span class="globe-badge">🌐</span> Online Music</h2>
+                    {#if searchingOnline}<span class="mini-spin"></span>{/if}
+                  </div>
+                  {#if onlineSearchTracks.length}
+                    <div class="track-list">
+                      {#each onlineSearchTracks as tr (tr.id)}
+                        <div
+                          class="track-row"
+                          class:active={currentTrack?.id === tr.id}
+                          role="button"
+                          tabindex="0"
+                          onclick={() => playOnlineTrackWithRadio(tr)}
+                          onkeydown={(e) => e.key === 'Enter' && playOnlineTrackWithRadio(tr)}
+                        >
+                          <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
+                          <div class="tr-meta">
+                            <div class="tr-title"><span class="globe-mini">🌐</span>{tr.title}</div>
+                            <div class="tr-sub">{tr.artist} • {tr.album}</div>
+                          </div>
+                          {#if currentTrack?.id === tr.id && isPlaying}
+                            <div class="eq-bars"><span></span><span></span><span></span></div>
+                          {/if}
+                          <span class="tr-dur tabular">{formatTime(tr.durationMs)}</span>
+                          <button
+                            class="tr-add"
+                            aria-label="Add to queue"
+                            onclick={(e) => { e.stopPropagation(); addToQueue(tr); }}
+                          >+</button>
+                        </div>
+                      {/each}
+                    </div>
+                  {:else if !searchingOnline}
+                    <div class="empty-inline">No online songs matched "{musicSearchQuery.trim()}".</div>
+                  {/if}
+                </section>
+              {/if}
+
+              {#if localSearchTracks.length}
+                <section class="section">
+                  <div class="sec-head"><h2>Local Songs ({localSearchTracks.length})</h2></div>
                   <div class="track-list">
-                    {#each onlineSearchTracks as tr (tr.id)}
+                    {#each localSearchTracks as tr, idx (tr.id)}
                       <div
                         class="track-row"
                         class:active={currentTrack?.id === tr.id}
                         role="button"
                         tabindex="0"
-                        onclick={() => playOnlineTrackWithRadio(tr)}
-                        onkeydown={(e) => e.key === 'Enter' && playOnlineTrackWithRadio(tr)}
+                        onclick={() => playFromList(localSearchTracks, idx, 'Search')}
+                        onkeydown={(e) => e.key === 'Enter' && playFromList(localSearchTracks, idx, 'Search')}
                       >
                         <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
                         <div class="tr-meta">
-                          <div class="tr-title"><span class="globe-mini">🌐</span>{tr.title}</div>
+                          <div class="tr-title">{tr.title}</div>
                           <div class="tr-sub">{tr.artist} • {tr.album}</div>
                         </div>
                         {#if currentTrack?.id === tr.id && isPlaying}
@@ -818,203 +1017,363 @@
                       </div>
                     {/each}
                   </div>
-                {:else if !searchingOnline}
-                  <div class="empty-inline">No online songs matched "{searchQuery.trim()}".</div>
+                </section>
+              {/if}
+
+              {#if !onlineSearchTracks.length && !localSearchTracks.length && !searchingOnline}
+                <div class="empty-msg">No music found for "{musicSearchQuery.trim()}".</div>
+              {/if}
+            </div>
+
+          {:else if musicCollectionView}
+            <!-- Collection / Album / Artist / Playlist / Folder Detail View -->
+            <div class="col-header">
+              <div class="col-hero">
+                {#if musicCollectionView.showArt && musicCollectionView.artUrl}
+                  <div class="col-cover">
+                    <MediaImage src={artSrc(musicCollectionView.artUrl)} alt={musicCollectionView.title} />
+                  </div>
                 {/if}
-              </section>
-            {/if}
-
-            {#if localSearchTracks.length}
-              <section class="section">
-                <div class="sec-head"><h2>Local Songs ({localSearchTracks.length})</h2></div>
-                <div class="track-list">
-                  {#each localSearchTracks as tr, idx (tr.id)}
-                    <div
-                      class="track-row"
-                      class:active={currentTrack?.id === tr.id}
-                      role="button"
-                      tabindex="0"
-                      onclick={() => playFromList(localSearchTracks, idx, 'Search')}
-                      onkeydown={(e) => e.key === 'Enter' && playFromList(localSearchTracks, idx, 'Search')}
-                    >
-                      <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
-                      <div class="tr-meta">
-                        <div class="tr-title">{tr.title}</div>
-                        <div class="tr-sub">{tr.artist} • {tr.album}</div>
-                      </div>
-                      {#if currentTrack?.id === tr.id && isPlaying}
-                        <div class="eq-bars"><span></span><span></span><span></span></div>
-                      {/if}
-                      <span class="tr-dur tabular">{formatTime(tr.durationMs)}</span>
+                <div>
+                  <div class="kicker">
+                    {#if musicCollectionView.isOnline}🌐 {/if}{musicCollectionView.kind || 'PLAYLIST'}
+                  </div>
+                  <h1>{musicCollectionView.title}</h1>
+                  <p class="hero-sub">{musicCollectionView.subtitle}</p>
+                  {#if musicCollectionView.tracks.length}
+                    <div class="action-row mt-12">
                       <button
-                        class="tr-add"
-                        aria-label="Add to queue"
-                        onclick={(e) => { e.stopPropagation(); addToQueue(tr); }}
-                      >+</button>
+                        class="primary-btn music-bg"
+                        onclick={() => playFromList(musicCollectionView.tracks, 0, musicCollectionView.title)}
+                      >
+                        ▶ Play All
+                      </button>
+                      <button
+                        class="ghost-btn"
+                        onclick={() => shufflePlayList(musicCollectionView.tracks, musicCollectionView.title)}
+                      >
+                        ⇄ Shuffle
+                      </button>
                     </div>
-                  {/each}
+                  {/if}
                 </div>
-              </section>
+              </div>
+            </div>
+
+            {#if loadingOnlineAlbum}
+              <div class="skeleton-rows">
+                {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-row"></div>{/each}
+              </div>
+            {:else if musicCollectionView.tracks.length}
+              <div class="track-list">
+                {#each musicCollectionView.tracks as tr, idx (tr.id + '_' + idx)}
+                  <div
+                    class="track-row"
+                    class:active={currentTrack?.id === tr.id}
+                    role="button"
+                    tabindex="0"
+                    onclick={() => playFromList(musicCollectionView.tracks, idx, musicCollectionView.title)}
+                    onkeydown={(e) => e.key === 'Enter' && playFromList(musicCollectionView.tracks, idx, musicCollectionView.title)}
+                  >
+                    <span class="tr-idx tabular">{idx + 1}</span>
+                    <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
+                    <div class="tr-meta">
+                      <div class="tr-title">
+                        {#if tr.isOnline}<span class="globe-mini">🌐</span>{/if}
+                        {tr.title}
+                      </div>
+                      <div class="tr-sub">{tr.artist}</div>
+                    </div>
+                    <div class="tr-album">{tr.album}</div>
+                    <button
+                      class="tr-like"
+                      class:liked={likedIds.has(String(tr.id))}
+                      aria-label="Like song"
+                      onclick={(e) => { e.stopPropagation(); toggleLike(tr); }}
+                    >
+                      {likedIds.has(String(tr.id)) ? '♥' : '♡'}
+                    </button>
+                    <span class="tr-dur tabular">{formatTime(tr.durationMs)}</span>
+                    <button
+                      class="tr-add"
+                      aria-label="Add to queue"
+                      onclick={(e) => { e.stopPropagation(); addToQueue(tr); }}
+                    >+</button>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div class="empty-msg">No songs in this collection yet.</div>
             {/if}
 
-            {#if filteredVideos.length}
-              <section class="section">
-                <div class="sec-head"><h2>Videos ({filteredVideos.length})</h2></div>
-                <div class="video-grid">
-                  {#each filteredVideos.slice(0, 12) as vid (vid.id)}
-                    <button class="video-card" onclick={() => openVideo(vid)}>
-                      <div class="thumb-wrap">
-                        <MediaImage src={mediaUrl(vid.thumbUrl)} alt={vid.title} fallback="▶" />
-                        <div class="thumb-play">▶</div>
-                        <span class="dur-pill tabular">{formatTime(vid.durationMs)}</span>
-                      </div>
-                      <div class="vid-info">
-                        <div class="card-title">{vid.title}</div>
-                        <div class="card-sub">{vid.folder}</div>
-                      </div>
+          {:else if musicBrowseAll === 'albums'}
+            <section class="section first">
+              <div class="sec-head"><h2>All Albums ({albums.length})</h2></div>
+              <div class="music-grid">
+                {#each albums as alb (alb.name)}
+                  <button
+                    class="music-card"
+                    onclick={() =>
+                      openLocalCollection(
+                        alb.name,
+                        `${alb.artist} • ${alb.trackCount} songs`,
+                        tracks.filter((t) => t.album === alb.name),
+                        alb.artUrl,
+                        'ALBUM',
+                        true
+                      )}
+                  >
+                    <div class="art-wrap"><MediaImage src={artSrc(alb.artUrl)} alt={alb.name} /></div>
+                    <div class="card-title">{alb.name}</div>
+                    <div class="card-sub">{alb.artist} • {alb.trackCount} songs</div>
+                  </button>
+                {/each}
+              </div>
+            </section>
+
+          {:else if musicBrowseAll === 'artists'}
+            <section class="section first">
+              <div class="sec-head"><h2>All Artists ({artists.length})</h2></div>
+              <div class="music-grid">
+                {#each artists as art (art.name)}
+                  <button
+                    class="music-card"
+                    onclick={() =>
+                      openLocalCollection(
+                        art.name,
+                        `${art.trackCount} songs • ${art.albumCount} albums`,
+                        tracks.filter((t) => t.artist === art.name),
+                        art.artUrl,
+                        'ARTIST',
+                        true
+                      )}
+                  >
+                    <div class="art-wrap round"><MediaImage src={artSrc(art.artUrl)} alt={art.name} round={true} fallback="♫" /></div>
+                    <div class="card-title">{art.name}</div>
+                    <div class="card-sub">{art.trackCount} songs</div>
+                  </button>
+                {/each}
+              </div>
+            </section>
+
+          {:else if musicBrowseAll === 'playlists'}
+            <section class="section first">
+              <div class="sec-head"><h2>All Playlists ({devicePlaylists.length})</h2></div>
+              {#if devicePlaylists.length}
+                <div class="music-grid">
+                  {#each devicePlaylists as pl (pl.id)}
+                    <button
+                      class="music-card"
+                      onclick={() =>
+                        openLocalCollection(
+                          pl.name,
+                          `${pl.trackCount} songs`,
+                          pl.tracks || [],
+                          '',
+                          'PLAYLIST',
+                          false
+                        )}
+                    >
+                      <div class="pl-icon-box">♫</div>
+                      <div class="card-title">{pl.name}</div>
+                      <div class="card-sub tabular">{pl.trackCount} songs</div>
                     </button>
                   {/each}
                 </div>
-              </section>
-            {/if}
-
-            {#if !onlineSearchTracks.length && !localSearchTracks.length && !filteredVideos.length && !searchingOnline}
-              <div class="empty-msg">No results found for "{searchQuery.trim()}".</div>
-            {/if}
-          </div>
-
-        {:else if activeTab === 'music'}
-          <div class="view-animate">
-            {#if musicCollectionView}
-              <!-- Collection / Album / Artist / Playlist / All Songs Detail View with Play All & Shuffle -->
-              <div class="col-header">
-                <button class="ghost-btn" onclick={() => (musicCollectionView = null)}>← Back to JK Music</button>
-                <div class="col-hero">
-                  {#if musicCollectionView.artUrl}
-                    <div class="col-cover">
-                      <MediaImage src={artSrc(musicCollectionView.artUrl)} alt={musicCollectionView.title} />
-                    </div>
-                  {/if}
-                  <div>
-                    <div class="kicker">
-                      {#if musicCollectionView.isOnline}🌐 {/if}{musicCollectionView.kind || 'PLAYLIST'}
-                    </div>
-                    <h1>{musicCollectionView.title}</h1>
-                    <p class="hero-sub">{musicCollectionView.subtitle}</p>
-                    {#if musicCollectionView.tracks.length}
-                      <div class="action-row mt-12">
-                        <button
-                          class="primary-btn music-bg"
-                          onclick={() => playFromList(musicCollectionView.tracks, 0, musicCollectionView.title)}
-                        >
-                          ▶ Play All
-                        </button>
-                        <button
-                          class="ghost-btn"
-                          onclick={() => shufflePlayList(musicCollectionView.tracks, musicCollectionView.title)}
-                        >
-                          ⇄ Shuffle
-                        </button>
-                      </div>
-                    {/if}
-                  </div>
-                </div>
-              </div>
-
-              {#if loadingOnlineAlbum}
-                <div class="skeleton-rows">
-                  {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-row"></div>{/each}
-                </div>
-              {:else if musicCollectionView.tracks.length}
-                <div class="track-list">
-                  {#each musicCollectionView.tracks as tr, idx (tr.id + '_' + idx)}
-                    <div
-                      class="track-row"
-                      class:active={currentTrack?.id === tr.id}
-                      role="button"
-                      tabindex="0"
-                      onclick={() => playFromList(musicCollectionView.tracks, idx, musicCollectionView.title)}
-                      onkeydown={(e) => e.key === 'Enter' && playFromList(musicCollectionView.tracks, idx, musicCollectionView.title)}
-                    >
-                      <span class="tr-idx tabular">{idx + 1}</span>
-                      <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
-                      <div class="tr-meta">
-                        <div class="tr-title">
-                          {#if tr.isOnline}<span class="globe-mini">🌐</span>{/if}
-                          {tr.title}
-                        </div>
-                        <div class="tr-sub">{tr.artist}</div>
-                      </div>
-                      <div class="tr-album">{tr.album}</div>
-                      <button
-                        class="tr-like"
-                        class:liked={likedIds.has(String(tr.id))}
-                        aria-label="Like song"
-                        onclick={(e) => { e.stopPropagation(); toggleLike(tr); }}
-                      >
-                        {likedIds.has(String(tr.id)) ? '♥' : '♡'}
-                      </button>
-                      <span class="tr-dur tabular">{formatTime(tr.durationMs)}</span>
-                      <button
-                        class="tr-add"
-                        aria-label="Add to queue"
-                        onclick={(e) => { e.stopPropagation(); addToQueue(tr); }}
-                      >+</button>
-                    </div>
-                  {/each}
-                </div>
               {:else}
-                <div class="empty-msg">No songs in this collection yet.</div>
+                <div class="empty-msg">No custom playlists created on your phone yet.</div>
               {/if}
+            </section>
 
-            {:else}
-              <!-- UNIFIED JK MUSIC HOME -->
-
-              <!-- 1. Mood Chips Bar (🌐 Online) -->
-              {#if onlineAvailable}
-                <div class="mood-bar">
+          {:else if musicBrowseAll === 'folders'}
+            <section class="section first">
+              <div class="sec-head"><h2>All Music Folders ({musicFolders.length})</h2></div>
+              <div class="music-folder-grid">
+                {#each musicFolders as mf (mf.name)}
                   <button
-                    class="mood-chip"
-                    class:active={!activeMood}
-                    onclick={() => { activeMood = null; moodTracks = []; }}
+                    class="mf-card"
+                    onclick={() =>
+                      openLocalCollection(
+                        mf.name,
+                        `${mf.trackCount} songs in folder`,
+                        tracks.filter((t) => t.folder === mf.name),
+                        '',
+                        'FOLDER',
+                        false
+                      )}
                   >
-                    All
+                    <div class="clean-folder-badge music">
+                      <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                        <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+                      </svg>
+                    </div>
+                    <div class="mf-meta">
+                      <div class="card-title">{mf.name}</div>
+                      <div class="card-sub tabular">{mf.trackCount} songs</div>
+                    </div>
                   </button>
-                  {#if loadingOnlineHome && !onlineMoodChips.length}
-                    {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-chip"></div>{/each}
-                  {:else}
-                    {#each onlineMoodChips as chip}
-                      <button
-                        class="mood-chip"
-                        class:active={activeMood?.params === chip.params}
-                        onclick={() => selectMood(chip)}
-                      >
-                        {chip.title}
-                      </button>
-                    {/each}
+                {/each}
+              </div>
+            </section>
+
+          {:else}
+            <!-- UNIFIED JK MUSIC HOME -->
+
+            <!-- Library Category Pills (All Albums, All Artists, All Playlists, Folders) -->
+            <div class="lib-pills-bar">
+              <button class="lib-pill active" onclick={() => (musicBrowseAll = null)}>Home</button>
+              <button class="lib-pill" onclick={() => (musicBrowseAll = 'albums')}>All Albums ({albums.length})</button>
+              <button class="lib-pill" onclick={() => (musicBrowseAll = 'artists')}>All Artists ({artists.length})</button>
+              <button class="lib-pill" onclick={() => (musicBrowseAll = 'playlists')}>All Playlists ({devicePlaylists.length})</button>
+              <button class="lib-pill" onclick={() => (musicBrowseAll = 'folders')}>Music Folders ({musicFolders.length})</button>
+            </div>
+
+            <!-- Mood Chips Bar (🌐 Online) -->
+            {#if onlineAvailable}
+              <div class="mood-bar">
+                <button
+                  class="mood-chip"
+                  class:active={!activeMood}
+                  onclick={() => { activeMood = null; moodTracks = []; }}
+                >
+                  All
+                </button>
+                {#if loadingOnlineHome && !onlineMoodChips.length}
+                  {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-chip"></div>{/each}
+                {:else}
+                  {#each onlineMoodChips as chip}
+                    <button
+                      class="mood-chip"
+                      class:active={activeMood?.params === chip.params}
+                      onclick={() => selectMood(chip)}
+                    >
+                      {chip.title}
+                    </button>
+                  {/each}
+                {/if}
+              </div>
+            {/if}
+
+            {#if activeMood}
+              <section class="section first">
+                <div class="sec-head">
+                  <h2><span class="globe-badge">🌐</span> {activeMood.title} Mix</h2>
+                  {#if moodTracks.length}
+                    <div class="action-row">
+                      <button class="primary-btn music-bg" onclick={() => playFromList(moodTracks, 0, activeMood.title)}>▶ Play All</button>
+                      <button class="ghost-btn" onclick={() => shufflePlayList(moodTracks, activeMood.title)}>⇄ Shuffle</button>
+                    </div>
                   {/if}
                 </div>
-              {/if}
+                {#if loadingMood}
+                  <div class="skeleton-rows">
+                    {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-row"></div>{/each}
+                  </div>
+                {:else if moodTracks.length}
+                  <div class="qp-grid">
+                    {#each moodTracks as tr (tr.id)}
+                      <div
+                        class="track-row"
+                        class:active={currentTrack?.id === tr.id}
+                        role="button"
+                        tabindex="0"
+                        onclick={() => playOnlineTrackWithRadio(tr)}
+                        onkeydown={(e) => e.key === 'Enter' && playOnlineTrackWithRadio(tr)}
+                      >
+                        <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
+                        <div class="tr-meta">
+                          <div class="tr-title"><span class="globe-mini">🌐</span>{tr.title}</div>
+                          <div class="tr-sub">{tr.artist}</div>
+                        </div>
+                        {#if currentTrack?.id === tr.id && isPlaying}
+                          <div class="eq-bars"><span></span><span></span><span></span></div>
+                        {/if}
+                        <button class="tr-add" aria-label="Add to queue" onclick={(e) => { e.stopPropagation(); addToQueue(tr); }}>+</button>
+                      </div>
+                    {/each}
+                  </div>
+                {:else}
+                  <div class="empty-msg">No tracks returned for {activeMood.title}.</div>
+                {/if}
+              </section>
+            {:else}
+              <!-- Quick Playlists (No "Synced with Phone" pill, no album art on open) -->
+              <section class="section first">
+                <div class="sec-head"><h2>Quick Playlists</h2></div>
+                <div class="qp-playlist-row">
+                  <button
+                    class="quick-pl-card liked-grad"
+                    onclick={() => openLocalCollection('Liked Music', `${likedTracks.length} songs`, likedTracks, '', 'QUICK PLAYLIST', false)}
+                  >
+                    <span class="qpl-icon">♥</span>
+                    <div>
+                      <div class="qpl-title">Liked Music</div>
+                      <div class="qpl-sub tabular">{likedTracks.length} songs</div>
+                    </div>
+                  </button>
+                  <button
+                    class="quick-pl-card recent-grad"
+                    onclick={() => openLocalCollection('Recently Played', `${recentlyPlayed.length} songs`, recentlyPlayed, '', 'QUICK PLAYLIST', false)}
+                  >
+                    <span class="qpl-icon">↺</span>
+                    <div>
+                      <div class="qpl-title">Recently Played</div>
+                      <div class="qpl-sub tabular">{recentlyPlayed.length} songs</div>
+                    </div>
+                  </button>
+                  <button
+                    class="quick-pl-card added-grad"
+                    onclick={() => openLocalCollection('Last Added', `${(lastAdded.length ? lastAdded : tracks.slice(0, 60)).length} songs`, lastAdded.length ? lastAdded : tracks.slice(0, 60), '', 'QUICK PLAYLIST', false)}
+                  >
+                    <span class="qpl-icon">✦</span>
+                    <div>
+                      <div class="qpl-title">Last Added</div>
+                      <div class="qpl-sub tabular">{(lastAdded.length ? lastAdded : tracks.slice(0, 60)).length} songs</div>
+                    </div>
+                  </button>
+                  <button
+                    class="quick-pl-card most-grad"
+                    onclick={() => openLocalCollection('Most Played', `${mostPlayed.length} songs`, mostPlayed, '', 'QUICK PLAYLIST', false)}
+                  >
+                    <span class="qpl-icon">★</span>
+                    <div>
+                      <div class="qpl-title">Most Played</div>
+                      <div class="qpl-sub tabular">{mostPlayed.length} songs</div>
+                    </div>
+                  </button>
+                  <button
+                    class="quick-pl-card all-grad"
+                    onclick={() => openLocalCollection('All Songs', `${tracks.length} songs`, tracks, '', 'LIBRARY', false)}
+                  >
+                    <span class="qpl-icon">♪</span>
+                    <div>
+                      <div class="qpl-title">All Songs</div>
+                      <div class="qpl-sub tabular">{tracks.length} songs</div>
+                    </div>
+                  </button>
+                </div>
+              </section>
 
-              {#if activeMood}
-                <section class="section first">
+              <!-- Quick Picks (🌐 Online Mix — removed "START RADIO FROM A SONG" kicker) -->
+              {#if onlineAvailable}
+                <section class="section">
                   <div class="sec-head">
-                    <h2><span class="globe-badge">🌐</span> {activeMood.title} Mix</h2>
+                    <h2><span class="globe-badge">🌐</span> Quick Picks</h2>
                     <div class="action-row">
-                      {#if moodTracks.length}
-                        <button class="primary-btn music-bg" onclick={() => playFromList(moodTracks, 0, activeMood.title)}>▶ Play All</button>
-                        <button class="ghost-btn" onclick={() => shufflePlayList(moodTracks, activeMood.title)}>⇄ Shuffle</button>
+                      <button class="ghost-btn" onclick={() => loadOnlineHome(Math.floor(Math.random() * 999))}>Refresh</button>
+                      {#if onlineQuickPicks.length}
+                        <button class="primary-btn music-bg" onclick={() => playFromList(onlineQuickPicks, 0, 'Quick Picks')}>▶ Play All</button>
+                        <button class="ghost-btn" onclick={() => shufflePlayList(onlineQuickPicks, 'Quick Picks')}>⇄ Shuffle</button>
                       {/if}
-                      <button class="ghost-btn" onclick={() => { activeMood = null; moodTracks = []; }}>Back</button>
                     </div>
                   </div>
-                  {#if loadingMood}
-                    <div class="skeleton-rows">
+                  {#if loadingOnlineHome && !onlineQuickPicks.length}
+                    <div class="qp-grid">
                       {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-row"></div>{/each}
                     </div>
-                  {:else if moodTracks.length}
+                  {:else}
                     <div class="qp-grid">
-                      {#each moodTracks as tr (tr.id)}
+                      {#each onlineQuickPicks.slice(0, 12) as tr (tr.id)}
                         <div
                           class="track-row"
                           class:active={currentTrack?.id === tr.id}
@@ -1035,304 +1394,207 @@
                         </div>
                       {/each}
                     </div>
-                  {:else}
-                    <div class="empty-msg">No tracks returned for {activeMood.title}.</div>
                   {/if}
                 </section>
-              {:else}
-                <!-- 2. Quick Playlists (Device-Synced: Liked, Recently Played, Last Added, Most Played, All Songs) -->
-                <section class="section first">
+              {/if}
+
+              <!-- Albums (with See All -> All Albums) -->
+              {#if topAlbums.length}
+                <section class="section">
                   <div class="sec-head">
-                    <h2>Quick Playlists</h2>
-                    {#if deviceSynced}<span class="sync-pill">Synced with Phone</span>{/if}
+                    <h2>Albums</h2>
+                    <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'albums')}>See all ({albums.length})</button>
                   </div>
-                  <div class="qp-playlist-row">
-                    <button
-                      class="quick-pl-card liked-grad"
-                      onclick={() => openLocalCollection('Liked Music', `${likedTracks.length} songs`, likedTracks, likedTracks[0]?.artUrl || '', 'QUICK PLAYLIST')}
-                    >
-                      <span class="qpl-icon">♥</span>
-                      <div>
-                        <div class="qpl-title">Liked Music</div>
-                        <div class="qpl-sub tabular">{likedTracks.length} songs</div>
-                      </div>
-                    </button>
-                    <button
-                      class="quick-pl-card recent-grad"
-                      onclick={() => openLocalCollection('Recently Played', `${recentlyPlayed.length} songs`, recentlyPlayed, recentlyPlayed[0]?.artUrl || '', 'QUICK PLAYLIST')}
-                    >
-                      <span class="qpl-icon">↺</span>
-                      <div>
-                        <div class="qpl-title">Recently Played</div>
-                        <div class="qpl-sub tabular">{recentlyPlayed.length} songs</div>
-                      </div>
-                    </button>
-                    <button
-                      class="quick-pl-card added-grad"
-                      onclick={() => openLocalCollection('Last Added', `${(lastAdded.length ? lastAdded : tracks.slice(0, 60)).length} songs`, lastAdded.length ? lastAdded : tracks.slice(0, 60), tracks[0]?.artUrl || '', 'QUICK PLAYLIST')}
-                    >
-                      <span class="qpl-icon">✦</span>
-                      <div>
-                        <div class="qpl-title">Last Added</div>
-                        <div class="qpl-sub tabular">{(lastAdded.length ? lastAdded : tracks.slice(0, 60)).length} songs</div>
-                      </div>
-                    </button>
-                    <button
-                      class="quick-pl-card most-grad"
-                      onclick={() => openLocalCollection('Most Played', `${mostPlayed.length} songs`, mostPlayed, mostPlayed[0]?.artUrl || '', 'QUICK PLAYLIST')}
-                    >
-                      <span class="qpl-icon">★</span>
-                      <div>
-                        <div class="qpl-title">Most Played</div>
-                        <div class="qpl-sub tabular">{mostPlayed.length} songs</div>
-                      </div>
-                    </button>
-                    <button
-                      class="quick-pl-card all-grad"
-                      onclick={() => openLocalCollection('All Songs', `${tracks.length} songs`, tracks, tracks[0]?.artUrl || '', 'LIBRARY')}
-                    >
-                      <span class="qpl-icon">♪</span>
-                      <div>
-                        <div class="qpl-title">All Songs</div>
-                        <div class="qpl-sub tabular">{tracks.length} songs</div>
-                      </div>
-                    </button>
+                  <div class="music-grid">
+                    {#each topAlbums as alb (alb.name)}
+                      <button
+                        class="music-card"
+                        onclick={() =>
+                          openLocalCollection(
+                            alb.name,
+                            `${alb.artist} • ${alb.trackCount} songs`,
+                            tracks.filter((t) => t.album === alb.name),
+                            alb.artUrl,
+                            'ALBUM',
+                            true
+                          )}
+                      >
+                        <div class="art-wrap"><MediaImage src={artSrc(alb.artUrl)} alt={alb.name} /></div>
+                        <div class="card-title">{alb.name}</div>
+                        <div class="card-sub">{alb.artist} • {alb.trackCount} songs</div>
+                      </button>
+                    {/each}
                   </div>
                 </section>
+              {/if}
 
-                <!-- 3. Quick Picks (🌐 Online Mix with Auto Radio) -->
-                {#if onlineAvailable}
-                  <section class="section">
-                    <div class="sec-head">
-                      <div>
-                        <div class="kicker">START RADIO FROM A SONG</div>
-                        <h2><span class="globe-badge">🌐</span> Quick Picks</h2>
-                      </div>
+              <!-- Artists (with See All -> All Artists) -->
+              {#if topArtists.length}
+                <section class="section">
+                  <div class="sec-head">
+                    <h2>Artists</h2>
+                    <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'artists')}>See all ({artists.length})</button>
+                  </div>
+                  <div class="music-grid">
+                    {#each topArtists as art (art.name)}
+                      <button
+                        class="music-card"
+                        onclick={() =>
+                          openLocalCollection(
+                            art.name,
+                            `${art.trackCount} songs • ${art.albumCount} albums`,
+                            tracks.filter((t) => t.artist === art.name),
+                            art.artUrl,
+                            'ARTIST',
+                            true
+                          )}
+                      >
+                        <div class="art-wrap round"><MediaImage src={artSrc(art.artUrl)} alt={art.name} round={true} fallback="♫" /></div>
+                        <div class="card-title">{art.name}</div>
+                        <div class="card-sub">{art.trackCount} songs</div>
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
+              <!-- Device Playlists (with See All -> All Playlists) -->
+              {#if devicePlaylists.length}
+                <section class="section">
+                  <div class="sec-head">
+                    <h2>Your Playlists</h2>
+                    <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'playlists')}>See all ({devicePlaylists.length})</button>
+                  </div>
+                  <div class="music-grid">
+                    {#each devicePlaylists.slice(0, 12) as pl (pl.id)}
+                      <button
+                        class="music-card"
+                        onclick={() =>
+                          openLocalCollection(
+                            pl.name,
+                            `${pl.trackCount} songs`,
+                            pl.tracks || [],
+                            '',
+                            'PLAYLIST',
+                            false
+                          )}
+                      >
+                        <div class="pl-icon-box">♫</div>
+                        <div class="card-title">{pl.name}</div>
+                        <div class="card-sub tabular">{pl.trackCount} songs</div>
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
+              <!-- New Releases & Trending (🌐) -->
+              {#if onlineAvailable && (onlineTrending.length || loadingOnlineHome)}
+                <section class="section">
+                  <div class="sec-head">
+                    <h2><span class="globe-badge">🌐</span> New Releases &amp; Trending</h2>
+                    {#if onlineTrending.length}
                       <div class="action-row">
-                        <button class="ghost-btn" onclick={() => loadOnlineHome(Math.floor(Math.random() * 999))}>Refresh</button>
-                        {#if onlineQuickPicks.length}
-                          <button class="primary-btn music-bg" onclick={() => playFromList(onlineQuickPicks, 0, 'Quick Picks')}>▶ Play All</button>
-                          <button class="ghost-btn" onclick={() => shufflePlayList(onlineQuickPicks, 'Quick Picks')}>⇄ Shuffle</button>
-                        {/if}
-                      </div>
-                    </div>
-                    {#if loadingOnlineHome && !onlineQuickPicks.length}
-                      <div class="qp-grid">
-                        {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-row"></div>{/each}
-                      </div>
-                    {:else}
-                      <div class="qp-grid">
-                        {#each onlineQuickPicks.slice(0, 12) as tr (tr.id)}
-                          <div
-                            class="track-row"
-                            class:active={currentTrack?.id === tr.id}
-                            role="button"
-                            tabindex="0"
-                            onclick={() => playOnlineTrackWithRadio(tr)}
-                            onkeydown={(e) => e.key === 'Enter' && playOnlineTrackWithRadio(tr)}
-                          >
-                            <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
-                            <div class="tr-meta">
-                              <div class="tr-title"><span class="globe-mini">🌐</span>{tr.title}</div>
-                              <div class="tr-sub">{tr.artist}</div>
-                            </div>
-                            {#if currentTrack?.id === tr.id && isPlaying}
-                              <div class="eq-bars"><span></span><span></span><span></span></div>
-                            {/if}
-                            <button class="tr-add" aria-label="Add to queue" onclick={(e) => { e.stopPropagation(); addToQueue(tr); }}>+</button>
-                          </div>
-                        {/each}
+                        <button class="ghost-btn" onclick={() => playFromList(onlineTrending, 0, 'Trending')}>▶ Play All</button>
+                        <button class="ghost-btn" onclick={() => shufflePlayList(onlineTrending, 'Trending')}>⇄ Shuffle</button>
                       </div>
                     {/if}
-                  </section>
-                {/if}
-
-                <!-- 4. Albums (Right after Quick Picks!) -->
-                {#if topAlbums.length}
-                  <section class="section">
-                    <div class="sec-head"><h2>Albums</h2></div>
+                  </div>
+                  {#if loadingOnlineHome && !onlineTrending.length}
                     <div class="music-grid">
-                      {#each topAlbums as alb (alb.name)}
-                        <button
-                          class="music-card"
-                          onclick={() =>
-                            openLocalCollection(
-                              alb.name,
-                              `${alb.artist} • ${alb.trackCount} songs`,
-                              tracks.filter((t) => t.album === alb.name),
-                              alb.artUrl,
-                              'ALBUM'
-                            )}
-                        >
-                          <div class="art-wrap"><MediaImage src={artSrc(alb.artUrl)} alt={alb.name} /></div>
-                          <div class="card-title">{alb.name}</div>
-                          <div class="card-sub">{alb.artist} • {alb.trackCount} songs</div>
-                        </button>
-                      {/each}
+                      {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-card"></div>{/each}
                     </div>
-                  </section>
-                {/if}
-
-                <!-- 5. Artists -->
-                {#if topArtists.length}
-                  <section class="section">
-                    <div class="sec-head"><h2>Artists</h2></div>
+                  {:else}
                     <div class="music-grid">
-                      {#each topArtists as art (art.name)}
+                      {#each onlineTrending.slice(0, 12) as tr (tr.id)}
                         <button
                           class="music-card"
-                          onclick={() =>
-                            openLocalCollection(
-                              art.name,
-                              `${art.trackCount} songs • ${art.albumCount} albums`,
-                              tracks.filter((t) => t.artist === art.name),
-                              art.artUrl,
-                              'ARTIST'
-                            )}
-                        >
-                          <div class="art-wrap round"><MediaImage src={artSrc(art.artUrl)} alt={art.name} round={true} fallback="♫" /></div>
-                          <div class="card-title">{art.name}</div>
-                          <div class="card-sub">{art.trackCount} songs</div>
-                        </button>
-                      {/each}
-                    </div>
-                  </section>
-                {/if}
-
-                <!-- 6. Your Device Playlists (Synced from JK Music App) -->
-                {#if devicePlaylists.length}
-                  <section class="section">
-                    <div class="sec-head"><h2>Your Playlists</h2></div>
-                    <div class="music-grid">
-                      {#each devicePlaylists as pl (pl.id)}
-                        <button
-                          class="music-card"
-                          onclick={() =>
-                            openLocalCollection(
-                              pl.name,
-                              `${pl.trackCount} songs • Device Playlist`,
-                              pl.tracks || [],
-                              pl.artUrl,
-                              'PLAYLIST'
-                            )}
+                          class:playing={currentTrack?.id === tr.id}
+                          onclick={() => playOnlineTrackWithRadio(tr)}
                         >
                           <div class="art-wrap">
-                            <MediaImage src={artSrc(pl.artUrl)} alt={pl.name} fallback="♫" />
+                            <MediaImage src={artSrc(tr.artUrl)} alt={tr.title} />
+                            <span class="globe-corner">🌐</span>
                             <div class="play-fab music-bg">▶</div>
                           </div>
-                          <div class="card-title">{pl.name}</div>
-                          <div class="card-sub tabular">{pl.trackCount} songs</div>
+                          <div class="card-title">{tr.title}</div>
+                          <div class="card-sub">{tr.artist}</div>
                         </button>
                       {/each}
                     </div>
-                  </section>
-                {/if}
+                  {/if}
+                </section>
+              {/if}
 
-                <!-- 7. New Releases & Trending (🌐) -->
-                {#if onlineAvailable && (onlineTrending.length || loadingOnlineHome)}
-                  <section class="section">
-                    <div class="sec-head">
-                      <h2><span class="globe-badge">🌐</span> New Releases &amp; Trending</h2>
-                      {#if onlineTrending.length}
-                        <div class="action-row">
-                          <button class="ghost-btn" onclick={() => playFromList(onlineTrending, 0, 'Trending')}>▶ Play All</button>
-                          <button class="ghost-btn" onclick={() => shufflePlayList(onlineTrending, 'Trending')}>⇄ Shuffle</button>
+              <!-- Online Albums (🌐) -->
+              {#if onlineAvailable && (onlineAlbums.length || loadingOnlineHome)}
+                <section class="section">
+                  <div class="sec-head">
+                    <h2><span class="globe-badge">🌐</span> Online Albums</h2>
+                  </div>
+                  {#if loadingOnlineHome && !onlineAlbums.length}
+                    <div class="music-grid">
+                      {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-card"></div>{/each}
+                    </div>
+                  {:else}
+                    <div class="music-grid">
+                      {#each onlineAlbums.slice(0, 12) as alb (alb.id)}
+                        <button class="music-card" onclick={() => openOnlineAlbum(alb)}>
+                          <div class="art-wrap">
+                            <MediaImage src={alb.artworkUrl} alt={alb.title} />
+                            <span class="globe-corner">🌐</span>
+                            <div class="play-fab music-bg">▶</div>
+                          </div>
+                          <div class="card-title">{alb.title}</div>
+                          <div class="card-sub">{alb.artist}{alb.year ? ` • ${alb.year}` : ''}</div>
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </section>
+              {/if}
+
+              <!-- Music Folders (Clean folder icon — NO album art on folders!) -->
+              {#if musicFolders.length}
+                <section class="section">
+                  <div class="sec-head">
+                    <h2>Music Folders</h2>
+                    <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'folders')}>See all ({musicFolders.length})</button>
+                  </div>
+                  <div class="music-folder-grid">
+                    {#each musicFolders.slice(0, 12) as mf (mf.name)}
+                      <button
+                        class="mf-card"
+                        onclick={() =>
+                          openLocalCollection(
+                            mf.name,
+                            `${mf.trackCount} songs in folder`,
+                            tracks.filter((t) => t.folder === mf.name),
+                            '',
+                            'FOLDER',
+                            false
+                          )}
+                      >
+                        <div class="clean-folder-badge music">
+                          <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                            <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+                          </svg>
                         </div>
-                      {/if}
-                    </div>
-                    {#if loadingOnlineHome && !onlineTrending.length}
-                      <div class="music-grid">
-                        {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-card"></div>{/each}
-                      </div>
-                    {:else}
-                      <div class="music-grid">
-                        {#each onlineTrending.slice(0, 12) as tr (tr.id)}
-                          <button
-                            class="music-card"
-                            class:playing={currentTrack?.id === tr.id}
-                            onclick={() => playOnlineTrackWithRadio(tr)}
-                          >
-                            <div class="art-wrap">
-                              <MediaImage src={artSrc(tr.artUrl)} alt={tr.title} />
-                              <span class="globe-corner">🌐</span>
-                              <div class="play-fab music-bg">▶</div>
-                            </div>
-                            <div class="card-title">{tr.title}</div>
-                            <div class="card-sub">{tr.artist}</div>
-                          </button>
-                        {/each}
-                      </div>
-                    {/if}
-                  </section>
-                {/if}
-
-                <!-- 8. Online Albums (🌐) -->
-                {#if onlineAvailable && (onlineAlbums.length || loadingOnlineHome)}
-                  <section class="section">
-                    <div class="sec-head">
-                      <h2><span class="globe-badge">🌐</span> Online Albums</h2>
-                    </div>
-                    {#if loadingOnlineHome && !onlineAlbums.length}
-                      <div class="music-grid">
-                        {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-card"></div>{/each}
-                      </div>
-                    {:else}
-                      <div class="music-grid">
-                        {#each onlineAlbums.slice(0, 12) as alb (alb.id)}
-                          <button class="music-card" onclick={() => openOnlineAlbum(alb)}>
-                            <div class="art-wrap">
-                              <MediaImage src={alb.artworkUrl} alt={alb.title} />
-                              <span class="globe-corner">🌐</span>
-                              <div class="play-fab music-bg">▶</div>
-                            </div>
-                            <div class="card-title">{alb.title}</div>
-                            <div class="card-sub">{alb.artist}{alb.year ? ` • ${alb.year}` : ''}</div>
-                          </button>
-                        {/each}
-                      </div>
-                    {/if}
-                  </section>
-                {/if}
-
-                <!-- 9. Music Folders (Folder shape with thumbnail inside) -->
-                {#if musicFolders.length}
-                  <section class="section">
-                    <div class="sec-head"><h2>Music Folders</h2></div>
-                    <div class="music-folder-grid">
-                      {#each musicFolders as mf (mf.name)}
-                        <button
-                          class="mf-card"
-                          onclick={() =>
-                            openLocalCollection(
-                              mf.name,
-                              `${mf.trackCount} songs in folder`,
-                              tracks.filter((t) => t.folder === mf.name),
-                              mf.artUrl,
-                              'FOLDER'
-                            )}
-                        >
-                          <div class="mini-folder-icon music-folder">
-                            <span class="mini-folder-tab"></span>
-                            <div class="mini-folder-body">
-                              <MediaImage src={artSrc(mf.artUrl)} alt={mf.name} />
-                            </div>
-                          </div>
-                          <div class="mf-meta">
-                            <div class="card-title">{mf.name}</div>
-                            <div class="card-sub tabular">{mf.trackCount} songs</div>
-                          </div>
-                        </button>
-                      {/each}
-                    </div>
-                  </section>
-                {/if}
+                        <div class="mf-meta">
+                          <div class="card-title">{mf.name}</div>
+                          <div class="card-sub tabular">{mf.trackCount} songs</div>
+                        </div>
+                      </button>
+                    {/each}
+                  </div>
+                </section>
               {/if}
             {/if}
-          </div>
+          {/if}
 
         {:else if activeTab === 'videos'}
-          <!-- JK VIDEOS (Folder shape with thumbnail inside, NO 0 B size, Blacklist skipped!) -->
-          <div class="view-animate">
+          <!-- JK VIDEOS (Clean Folder Icons without thumbnails + Video Cards with Play Icon + View & Sort Modal) -->
+          <div>
             <div class="view-header">
               <div class="seg-tabs video-seg">
                 <button
@@ -1348,45 +1610,87 @@
                   All Videos ({videos.length})
                 </button>
               </div>
-              {#if selectedVideoFolder}
-                <button class="ghost-btn" onclick={() => (selectedVideoFolder = '')}>← All Folders</button>
-              {/if}
+
+              <button class="ghost-btn vs-trigger" onclick={() => (showViewSortModal = true)}>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M4 6h16M7 12h10M10 18h4" stroke-linecap="round" />
+                </svg>
+                <span>View &amp; Sort</span>
+              </button>
             </div>
 
-            {#if videoSubTab === 'folders' && !selectedVideoFolder}
-              <div class="folder-grid">
-                {#each videoFolders as f (f.name)}
-                  <button class="folder-card" onclick={() => (selectedVideoFolder = f.name)}>
-                    <!-- Folder Icon Shape with Thumbnail Inside -->
-                    <div class="folder-shape">
-                      <div class="folder-tab"></div>
-                      <div class="folder-thumb">
-                        <MediaImage src={mediaUrl(f.thumbUrl)} alt={f.name} fallback="▶" />
-                        <div class="folder-scrim"></div>
-                        <span class="folder-count tabular">{f.videoCount} {f.videoCount === 1 ? 'video' : 'videos'}</span>
+            {#if videoSearchQuery.trim()}
+              <div class="sec-head"><h2>Videos ({filteredSortedVideos.length})</h2></div>
+              {#if filteredSortedVideos.length}
+                <div class={activeVideoPref.viewMode === 'list' ? 'video-list' : 'video-grid'}>
+                  {#each filteredSortedVideos as vid (vid.id)}
+                    <button
+                      class={activeVideoPref.viewMode === 'list' ? 'video-list-row' : 'video-card'}
+                      onclick={() => openVideo(vid)}
+                    >
+                      <div class={activeVideoPref.viewMode === 'list' ? 'vl-thumb' : 'thumb-wrap'}>
+                        <MediaImage src={mediaUrl(vid.thumbUrl)} alt={vid.title} fallback="▶" />
+                        <div class="vid-badge-play">
+                          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                            <path d="M8 5v14l11-7z" />
+                          </svg>
+                        </div>
+                        <span class="dur-pill tabular">{formatTime(vid.durationMs)}</span>
+                        {#if resolutionBadge(vid.width, vid.height)}
+                          <span class="res-pill">{resolutionBadge(vid.width, vid.height)}</span>
+                        {/if}
                       </div>
+                      <div class="vid-info">
+                        <div class="card-title">{vid.title}</div>
+                        <div class="card-sub">{vid.folder} • {formatBytes(vid.sizeBytes)}</div>
+                      </div>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <div class="empty-msg">No videos matched "{videoSearchQuery.trim()}".</div>
+              {/if}
+
+            {:else if videoSubTab === 'folders' && !selectedVideoFolder}
+              <div class={activeVideoPref.viewMode === 'list' ? 'folder-list' : 'folder-icon-grid'}>
+                {#each sortedVideoFolders as f (f.name)}
+                  <button
+                    class={activeVideoPref.viewMode === 'list' ? 'folder-list-row' : 'folder-icon-card'}
+                    onclick={() => (selectedVideoFolder = f.name)}
+                  >
+                    <div class="clean-folder-badge video">
+                      <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                        <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+                      </svg>
                     </div>
-                    <div class="folder-info">
+                    <div class="folder-text">
                       <div class="card-title">{f.name}</div>
+                      <div class="card-sub tabular">{f.videoCount} {f.videoCount === 1 ? 'video' : 'videos'}</div>
                     </div>
                   </button>
                 {/each}
               </div>
+
             {:else}
               {#if selectedVideoFolder}
                 <div class="breadcrumb">
-                  <button onclick={() => (selectedVideoFolder = '')}>Folders</button>
-                  <span>/</span>
                   <strong>{selectedVideoFolder}</strong>
-                  <span class="bc-count tabular">({filteredVideos.length})</span>
+                  <span class="bc-count tabular">({filteredSortedVideos.length})</span>
                 </div>
               {/if}
-              <div class="video-grid">
-                {#each filteredVideos as vid (vid.id)}
-                  <button class="video-card" onclick={() => openVideo(vid)}>
-                    <div class="thumb-wrap">
+              <div class={activeVideoPref.viewMode === 'list' ? 'video-list' : 'video-grid'}>
+                {#each filteredSortedVideos as vid (vid.id)}
+                  <button
+                    class={activeVideoPref.viewMode === 'list' ? 'video-list-row' : 'video-card'}
+                    onclick={() => openVideo(vid)}
+                  >
+                    <div class={activeVideoPref.viewMode === 'list' ? 'vl-thumb' : 'thumb-wrap'}>
                       <MediaImage src={mediaUrl(vid.thumbUrl)} alt={vid.title} fallback="▶" />
-                      <div class="thumb-play">▶</div>
+                      <div class="vid-badge-play">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                          <path d="M8 5v14l11-7z" />
+                        </svg>
+                      </div>
                       <span class="dur-pill tabular">{formatTime(vid.durationMs)}</span>
                       {#if resolutionBadge(vid.width, vid.height)}
                         <span class="res-pill">{resolutionBadge(vid.width, vid.height)}</span>
@@ -1404,96 +1708,98 @@
           </div>
 
         {:else if activeTab === 'settings'}
-          <div class="view-animate settings-wrap">
-            <h1>Settings</h1>
-            <p class="hero-sub">Customize your desktop, tablet &amp; mobile experience</p>
+          <!-- Clean Landscape Settings Page (No ambient gradient!) -->
+          <div class="settings-wrap">
+            <div class="settings-head">
+              <h1>Settings</h1>
+              <p class="hero-sub">Customize your desktop, tablet &amp; mobile experience</p>
+            </div>
 
-            <div class="settings-card">
-              <div class="sc-title">Session</div>
-              <div class="sc-row">
-                <div>
-                  <div class="card-title">{sessionInfo?.deviceName || 'Connected Browser'}</div>
-                  <div class="card-sub">
-                    {deviceSynced ? 'Two-way synced with JK Media Player on phone' : 'Connected on local Wi-Fi'}
+            <div class="settings-grid">
+              <div class="settings-card">
+                <div class="sc-title">Appearance</div>
+                <div class="sc-row">
+                  <div>
+                    <div class="card-title">Theme</div>
+                    <div class="card-sub">Switch between Dark, Light (White), or System theme</div>
+                  </div>
+                  <div class="seg-tabs">
+                    <button class:active={themeMode === 'dark'} onclick={() => applyTheme('dark')}>Dark</button>
+                    <button class:active={themeMode === 'light'} onclick={() => applyTheme('light')}>Light</button>
+                    <button class:active={themeMode === 'system'} onclick={() => applyTheme('system')}>System</button>
                   </div>
                 </div>
-                <button class="logout-btn" onclick={logout}>Sign out</button>
-              </div>
-            </div>
-
-            <div class="settings-card">
-              <div class="sc-title">Appearance</div>
-              <div class="sc-row">
-                <div>
-                  <div class="card-title">Theme</div>
-                  <div class="card-sub">Switch between Dark, Light (White), or System theme</div>
-                </div>
-                <div class="seg-tabs">
-                  <button class:active={themeMode === 'dark'} onclick={() => applyTheme('dark')}>Dark</button>
-                  <button class:active={themeMode === 'light'} onclick={() => applyTheme('light')}>Light</button>
-                  <button class:active={themeMode === 'system'} onclick={() => applyTheme('system')}>System</button>
-                </div>
-              </div>
-              <div class="sc-divider"></div>
-              <div class="sc-row">
-                <div>
-                  <div class="card-title">Smooth Animations</div>
-                  <div class="card-sub">Subtle transitions &amp; shimmer skeletons</div>
-                </div>
-                <button
-                  class="toggle-pill"
-                  class:on={animationsEnabled}
-                  aria-label="Toggle smooth animations"
-                  onclick={() => applyAnimations(!animationsEnabled)}
-                >
-                  <span></span>
-                </button>
-              </div>
-            </div>
-
-            <div class="settings-card">
-              <div class="sc-title">Online Extension Bridge</div>
-              <div class="sc-row">
-                <div>
-                  <div class="card-title">JKM Extension (Online Music &amp; Radio)</div>
-                  <div class="card-sub">
-                    {onlineAvailable
-                      ? `Connected: ${onlineExtensions.map((e) => e.name).join(', ')}`
-                      : 'Not detected on phone'}
+                <div class="sc-divider"></div>
+                <div class="sc-row">
+                  <div>
+                    <div class="card-title">Smooth Animations</div>
+                    <div class="card-sub">Subtle transitions &amp; shimmer skeletons</div>
                   </div>
+                  <button
+                    class="toggle-pill"
+                    class:on={animationsEnabled}
+                    aria-label="Toggle smooth animations"
+                    onclick={() => applyAnimations(!animationsEnabled)}
+                  >
+                    <span></span>
+                  </button>
                 </div>
-                <span class="status-pill" class:active={onlineAvailable}>
-                  {onlineAvailable ? 'Active' : 'Unavailable'}
-                </span>
               </div>
-            </div>
 
-            <div class="settings-card">
-              <div class="sc-title">Connected Devices ({devices.length})</div>
-              <div class="device-list">
-                {#each devices as dev (dev.id)}
-                  <div class="device-row">
-                    <div>
-                      <div class="card-title">{dev.deviceName}</div>
-                      <div class="card-sub tabular">{dev.ip} • ID: {dev.id}</div>
+              <div class="settings-card">
+                <div class="sc-title">Session &amp; Extensions</div>
+                <div class="sc-row">
+                  <div>
+                    <div class="card-title">{sessionInfo?.deviceName || 'Connected Browser'}</div>
+                    <div class="card-sub">
+                      {deviceSynced ? 'Two-way sync active with JK Media Player' : 'Connected on local Wi-Fi'}
                     </div>
-                    {#if dev.id === sessionInfo?.deviceId}
-                      <span class="status-pill active">This Device</span>
-                    {/if}
                   </div>
-                {/each}
+                  <button class="logout-btn" onclick={logout}>Sign out</button>
+                </div>
+                <div class="sc-divider"></div>
+                <div class="sc-row">
+                  <div>
+                    <div class="card-title">JKM Extension (Online Music)</div>
+                    <div class="card-sub">
+                      {onlineAvailable
+                        ? `Connected: ${onlineExtensions.map((e) => e.name).join(', ')}`
+                        : 'Not detected on phone'}
+                    </div>
+                  </div>
+                  <span class="status-pill" class:active={onlineAvailable}>
+                    {onlineAvailable ? 'Active' : 'Unavailable'}
+                  </span>
+                </div>
               </div>
-            </div>
 
-            <div class="settings-card">
-              <div class="sc-title">REST API v1 (Desktop App Ready)</div>
-              <code class="api-code">{window.location.origin}/api/v1/</code>
-              <div class="api-endpoints">
-                <span>GET /api/v1/sync/state</span>
-                <span>GET /api/v1/online/home</span>
-                <span>GET /api/v1/music/tracks</span>
-                <span>GET /api/v1/videos/folders</span>
-                <span>GET /api/v1/videos/:id/tracks</span>
+              <div class="settings-card">
+                <div class="sc-title">Connected Devices ({devices.length})</div>
+                <div class="device-list">
+                  {#each devices as dev (dev.id)}
+                    <div class="device-row">
+                      <div>
+                        <div class="card-title">{dev.deviceName}</div>
+                        <div class="card-sub tabular">{dev.ip} • ID: {dev.id}</div>
+                      </div>
+                      {#if dev.id === sessionInfo?.deviceId}
+                        <span class="status-pill active">This Device</span>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="settings-card">
+                <div class="sc-title">REST API v1 (Desktop App Ready)</div>
+                <code class="api-code">{window.location.origin}/api/v1/</code>
+                <div class="api-endpoints">
+                  <span>GET /api/v1/sync/state</span>
+                  <span>GET /api/v1/online/home</span>
+                  <span>GET /api/v1/music/tracks</span>
+                  <span>GET /api/v1/videos/folders</span>
+                  <span>GET /api/v1/videos/:id/tracks</span>
+                </div>
               </div>
             </div>
           </div>
@@ -1501,7 +1807,7 @@
       </div>
     </main>
 
-    <!-- Full Responsive YouTube Music Now Playing Overlay (Sidebar remains visible on Desktop!) -->
+    <!-- Full Responsive YouTube Music Now Playing Overlay -->
     {#if showNowPlaying && currentTrack}
       <NowPlayingOverlay
         track={currentTrack}
@@ -1532,21 +1838,38 @@
       />
     {/if}
 
-    <!-- YouTube Music-Style Persistent Bottom Player Bar (Bigger icons + Loading Spinner & Grayout) -->
+    <!-- YouTube Music-Style Persistent Bottom Player Bar (Smart Expanded Hit-Zone + Hover Time Tooltip) -->
     {#if currentTrack}
       <footer class="ytm-bar" class:is-loading={audioLoading}>
-        <!-- Top-edge full-width filled progress line -->
-        <input
-          class="jk-slider ytm-top-progress"
-          type="range"
-          min="0"
-          max={safeDuration || 1}
-          step="0.2"
-          value={currentTime}
-          aria-label="Seek track"
-          style="--pct: {audioSeekPct}%; --fill: {audioLoading ? '#64748b' : 'var(--music)'};"
-          oninput={(e) => seekAudio(Number(e.target.value))}
-        />
+        <!-- Smart YouTube Music Progress Bar with 22px hover/click zone + floating time tooltip -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="ytm-progress-hit"
+          class:active={progressHovering || progressDragging}
+          bind:this={progressHitEl}
+          onpointerenter={() => (progressHovering = true)}
+          onpointerleave={() => { if (!progressDragging) progressHovering = false; }}
+          onpointermove={handleProgressMove}
+          onpointerdown={handleProgressDown}
+          onpointerup={handleProgressUp}
+        >
+          {#if progressHovering || progressDragging}
+            <div class="ytm-hover-tip tabular" style="left: clamp(28px, {hoverPct}%, calc(100% - 28px));">
+              {formatTime(hoverTimeSec, true)}
+            </div>
+          {/if}
+          <div class="ytm-progress-track">
+            {#if progressHovering || progressDragging}
+              <div class="ytm-progress-ghost" style="width: {hoverPct}%;"></div>
+            {/if}
+            <div
+              class="ytm-progress-fill"
+              style="width: {audioSeekPct}%; background: {audioLoading ? '#64748b' : 'var(--music)'};"
+            >
+              <span class="ytm-progress-knob"></span>
+            </div>
+          </div>
+        </div>
 
         <div class="ytm-bar-left">
           <button class="ytm-ctrl-btn" onclick={prevTrack} aria-label="Previous" title="Previous">
@@ -1590,7 +1913,6 @@
         </button>
 
         <div class="ytm-bar-right">
-          <!-- Mobile quick play/pause button -->
           <button class="play-circle mobile-only-play" onclick={toggleAudioPlay} aria-label="Play or pause">
             {#if audioLoading}
               <span class="play-spin"></span>
@@ -1697,9 +2019,21 @@
       <button class:active={activeTab === 'settings'} onclick={() => { activeTab = 'settings'; closeNowPlaying(); }}>Settings</button>
     </nav>
 
+    <!-- Video View & Sort Modal -->
+    {#if showViewSortModal}
+      <VideoViewSortModal
+        viewMode={activeVideoPref.viewMode}
+        sortBy={activeVideoPref.sortBy}
+        sortAsc={activeVideoPref.sortAsc}
+        scopeLabel={currentVideoScopeLabel}
+        onApply={applyVideoViewSort}
+        onClose={() => (showViewSortModal = false)}
+      />
+    {/if}
+
     <!-- Cinema Video Player Modal -->
     {#if activeVideo}
-      <VideoPlayerModal video={activeVideo} onClose={() => (activeVideo = null)} />
+      <VideoPlayerModal video={activeVideo} onClose={closeVideo} />
     {/if}
   </div>
 {/if}
@@ -1720,6 +2054,7 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
+  .music-txt { color: var(--music); }
   .music-bg { background: var(--music) !important; color: #fff !important; }
   .mt-12 { margin-top: 12px; }
 
@@ -1757,39 +2092,66 @@
   .nav-count { margin-left: auto; font-style: normal; font-size: 11.5px; color: var(--text-dim); }
 
   .main { position: relative; z-index: 1; display: flex; flex-direction: column; min-width: 0; height: 100%; overflow: hidden; }
+
+  /* 3-Column Header: Left Back | Centered Search | Right Sync */
   .topbar {
-    display: flex; align-items: center; gap: 10px; padding: 13px 24px;
-    border-bottom: 1px solid var(--border); background: var(--bg-topbar); backdrop-filter: blur(18px);
+    display: grid;
+    grid-template-columns: 1fr minmax(220px, 540px) 1fr;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-topbar);
+    backdrop-filter: blur(18px);
+    min-height: 62px;
   }
+  .topbar-left { display: flex; align-items: center; justify-content: flex-start; }
+  .topbar-center { display: flex; align-items: center; justify-content: center; width: 100%; }
+  .topbar-right { display: flex; align-items: center; justify-content: flex-end; }
+  .header-back-btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 8px 13px; border-radius: 11px;
+    background: var(--bg-input); border: 1px solid var(--border); font-size: 13px; font-weight: 600; color: var(--text);
+  }
+  .header-back-btn:hover { background: var(--bg-card-hover); }
   .search-box {
-    flex: 1; max-width: 560px; display: flex; align-items: center; gap: 10px;
+    width: 100%; display: flex; align-items: center; gap: 10px;
     padding: 9px 14px; border-radius: 12px; background: var(--bg-input); border: 1px solid var(--border); color: var(--text-muted);
   }
   .search-box:focus-within { border-color: var(--border-strong); }
   .search-box input { flex: 1; background: transparent; border: none; outline: none; font-size: 14px; color: var(--text); }
   .clear-btn { color: var(--text-dim); font-size: 13px; }
-  .top-icon-btn, .refresh-btn {
-    height: 38px; padding: 0 12px; border-radius: 11px; background: var(--bg-input); border: 1px solid var(--border);
+  .refresh-btn {
+    height: 38px; padding: 0 15px; border-radius: 11px; background: var(--bg-input); border: 1px solid var(--border);
     font-size: 13px; font-weight: 600; color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center;
   }
-  .top-icon-btn:hover, .refresh-btn:hover { background: var(--bg-card-hover); color: var(--text); }
+  .refresh-btn:hover { background: var(--bg-card-hover); color: var(--text); }
 
   .content { flex: 1; overflow-y: auto; padding: 20px 26px 124px; }
   .section { margin-top: 28px; }
-  .section.first { margin-top: 16px; }
+  .section.first { margin-top: 14px; }
   .sec-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
   .sec-head h2 { font-size: 19px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 7px; }
   .kicker { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; color: var(--text-dim); margin-bottom: 2px; }
-  .sync-pill {
-    padding: 4px 10px; border-radius: 99px; background: rgba(34, 197, 94, 0.14);
-    color: var(--green); font-size: 11.5px; font-weight: 600;
-  }
   .globe-badge { font-size: 16px; }
   .globe-mini { font-size: 11.5px; margin-right: 4px; }
+  .link-btn { font-size: 13px; font-weight: 600; }
   .action-row { display: flex; gap: 8px; flex-wrap: wrap; }
   .primary-btn { padding: 8px 16px; border-radius: 10px; background: var(--video); color: #fff; font-size: 13px; font-weight: 600; }
-  .ghost-btn { padding: 8px 14px; border-radius: 10px; background: var(--bg-input); border: 1px solid var(--border); font-size: 13px; font-weight: 600; color: var(--text-muted); }
+  .ghost-btn {
+    padding: 8px 14px; border-radius: 10px; background: var(--bg-input); border: 1px solid var(--border);
+    font-size: 13px; font-weight: 600; color: var(--text-muted); display: inline-flex; align-items: center; gap: 7px;
+  }
   .ghost-btn:hover { color: var(--text); }
+
+  /* Library Category Pills */
+  .lib-pills-bar { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 10px; scrollbar-width: none; }
+  .lib-pills-bar::-webkit-scrollbar { display: none; }
+  .lib-pill {
+    flex-shrink: 0; padding: 7px 14px; border-radius: 99px; background: var(--bg-input); border: 1px solid var(--border);
+    font-size: 12.5px; font-weight: 600; color: var(--text-muted);
+  }
+  .lib-pill:hover { color: var(--text); border-color: var(--border-strong); }
+  .lib-pill.active { background: var(--music); border-color: var(--music); color: #fff; }
 
   /* Mood Chips Bar */
   .mood-bar { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; scrollbar-width: none; }
@@ -1821,10 +2183,8 @@
   .qpl-title { font-size: 14px; font-weight: 600; }
   .qpl-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 
-  /* Quick Picks grid */
   .qp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 4px 14px; }
 
-  /* Skeleton Shimmer Placeholders */
   .sk-chip, .sk-row, .sk-card {
     background: linear-gradient(110deg, rgba(148, 163, 184, 0.08) 25%, rgba(148, 163, 184, 0.18) 50%, rgba(148, 163, 184, 0.08) 75%);
     background-size: 220% 100%; animation: skWave 1.3s ease-in-out infinite;
@@ -1835,7 +2195,7 @@
   .skeleton-rows { display: flex; flex-direction: column; gap: 8px; }
   @keyframes skWave { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 
-  /* Music Cards & Folders */
+  /* Music Cards */
   .music-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 14px; }
   .music-card {
     padding: 11px; border-radius: var(--radius-md); background: var(--bg-card); border: 1px solid var(--border);
@@ -1845,6 +2205,11 @@
   .music-card.playing { border-color: var(--music); }
   .art-wrap { position: relative; width: 100%; aspect-ratio: 1; border-radius: 10px; overflow: hidden; margin-bottom: 10px; }
   .art-wrap.round { border-radius: 50%; }
+  .pl-icon-box {
+    width: 100%; aspect-ratio: 1; border-radius: 10px; margin-bottom: 10px;
+    background: var(--music-soft); color: var(--music); font-size: 38px;
+    display: flex; align-items: center; justify-content: center;
+  }
   .globe-corner {
     position: absolute; top: 6px; left: 6px; z-index: 2; font-size: 12px;
     padding: 2px 5px; border-radius: 6px; background: rgba(0, 0, 0, 0.65);
@@ -1858,24 +2223,18 @@
   .card-title { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .card-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  /* Music Folders with Thumbnail inside Folder Icon Shape */
+  /* Clean Folder Badges (No thumbnails on folders!) */
   .music-folder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
   .mf-card {
-    display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 13px;
+    display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 13px;
     background: var(--bg-card); border: 1px solid var(--border); text-align: left;
   }
   .mf-card:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
-  .mini-folder-icon {
-    position: relative; width: 52px; height: 46px; padding-top: 6px; flex-shrink: 0;
+  .clean-folder-badge {
+    width: 46px; height: 46px; border-radius: 12px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .mini-folder-tab {
-    position: absolute; top: 0; left: 0; width: 22px; height: 9px;
-    border-radius: 5px 5px 0 0; background: var(--music); opacity: 0.85;
-  }
-  .mini-folder-body {
-    width: 100%; height: 40px; border-radius: 0 8px 8px 8px; overflow: hidden;
-    border: 1.5px solid var(--music);
-  }
+  .clean-folder-badge.music { background: var(--music-soft); color: var(--music); }
+  .clean-folder-badge.video { width: 52px; height: 52px; background: var(--video-soft); color: var(--video-bright); }
   .mf-meta { min-width: 0; }
 
   /* Collection Detail Header */
@@ -1906,54 +2265,68 @@
   .tr-add { width: 28px; height: 28px; border-radius: 8px; font-size: 17px; color: var(--text-muted); }
   .tr-add:hover { background: var(--bg-input); color: var(--text); }
 
-  /* Video Folders (Folder Icon Shape with Thumbnail Inside, NO 0 B size!) */
+  /* Videos: Clean Folder Icons (Grid & List) + Video Cards with Play Badge */
   .view-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
   .seg-tabs { display: inline-flex; gap: 4px; padding: 4px; border-radius: 12px; background: var(--bg-input); border: 1px solid var(--border); }
   .seg-tabs button { padding: 7px 14px; border-radius: 9px; font-size: 13px; font-weight: 600; color: var(--text-muted); }
   .seg-tabs button.active { background: var(--video); color: #fff; }
 
-  .folder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(226px, 1fr)); gap: 18px; }
-  .folder-card {
-    padding: 12px; border-radius: var(--radius-md); background: var(--bg-card); border: 1px solid var(--border);
-    text-align: left; transition: background-color 0.15s ease, border-color 0.15s ease;
+  .folder-icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
+  .folder-icon-card {
+    display: flex; align-items: center; gap: 14px; padding: 15px 16px; border-radius: var(--radius-md);
+    background: var(--bg-card); border: 1px solid var(--border); text-align: left;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
   }
-  .folder-card:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
-  .folder-shape { position: relative; padding-top: 10px; }
-  .folder-tab {
-    position: absolute; top: 0; left: 0; width: 42%; height: 14px;
-    border-radius: 8px 10px 0 0; background: var(--video); opacity: 0.85;
+  .folder-icon-card:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
+  .folder-list { display: flex; flex-direction: column; gap: 8px; }
+  .folder-list-row {
+    display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 13px;
+    background: var(--bg-card); border: 1px solid var(--border); text-align: left;
   }
-  .folder-thumb {
-    position: relative; width: 100%; aspect-ratio: 16 / 9;
-    border-radius: 0 11px 11px 11px; overflow: hidden;
-    border: 1.5px solid rgba(99, 102, 241, 0.5);
-  }
-  .folder-scrim { position: absolute; inset: 0; z-index: 2; background: linear-gradient(0deg, rgba(0, 0, 0, 0.65), transparent 55%); pointer-events: none; }
-  .folder-count {
-    position: absolute; right: 8px; bottom: 7px; z-index: 3; padding: 3px 8px; border-radius: 7px;
-    background: rgba(0, 0, 0, 0.74); color: #fff; font-size: 11.5px; font-weight: 600;
-  }
-  .folder-info { padding: 10px 2px 2px; }
+  .folder-list-row:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
+  .folder-text { min-width: 0; }
 
-  .breadcrumb { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; font-size: 15px; }
-  .breadcrumb button { color: var(--video); font-weight: 600; }
-  .bc-count { font-size: 13px; color: var(--text-dim); }
+  .breadcrumb { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; font-size: 17px; }
+  .bc-count { font-size: 13.5px; color: var(--text-dim); }
+
   .video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(242px, 1fr)); gap: 16px; }
   .video-card { border-radius: var(--radius-md); overflow: hidden; background: var(--bg-card); border: 1px solid var(--border); text-align: left; }
   .video-card:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
   .thumb-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; }
-  .thumb-play { position: absolute; inset: 0; z-index: 2; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.32); color: #fff; font-size: 24px; opacity: 0; transition: opacity 0.16s ease; }
-  .video-card:hover .thumb-play { opacity: 1; }
-  .dur-pill { position: absolute; right: 8px; bottom: 8px; z-index: 3; padding: 3px 7px; border-radius: 7px; background: rgba(0, 0, 0, 0.78); color: #fff; font-size: 11.5px; font-weight: 600; }
+
+  .video-list { display: flex; flex-direction: column; gap: 8px; }
+  .video-list-row {
+    display: flex; align-items: center; gap: 14px; padding: 10px 12px; border-radius: 13px;
+    background: var(--bg-card); border: 1px solid var(--border); text-align: left;
+  }
+  .video-list-row:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
+  .vl-thumb { position: relative; width: 148px; aspect-ratio: 16 / 9; border-radius: 9px; overflow: hidden; flex-shrink: 0; }
+
+  /* Always-visible subtle video play badge so user immediately recognizes video items */
+  .vid-badge-play {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 2;
+    width: 40px; height: 40px; border-radius: 50%; background: rgba(15, 23, 42, 0.72);
+    border: 1.5px solid rgba(255, 255, 255, 0.3); color: #fff;
+    display: flex; align-items: center; justify-content: center;
+    transition: background-color 0.15s ease, transform 0.15s ease;
+  }
+  .video-card:hover .vid-badge-play,
+  .video-list-row:hover .vid-badge-play {
+    background: var(--video);
+    transform: translate(-50%, -50%) scale(1.08);
+  }
+  .dur-pill { position: absolute; right: 8px; bottom: 8px; z-index: 3; padding: 3px 7px; border-radius: 7px; background: rgba(0, 0, 0, 0.8); color: #fff; font-size: 11.5px; font-weight: 600; }
   .res-pill, .cc-pill { position: absolute; top: 8px; z-index: 3; padding: 2px 7px; border-radius: 6px; font-size: 10.5px; font-weight: 700; color: #fff; }
   .res-pill { left: 8px; background: rgba(99, 102, 241, 0.88); }
   .cc-pill { right: 8px; background: rgba(15, 23, 42, 0.85); }
-  .vid-info { padding: 12px 14px; }
+  .vid-info { padding: 12px 14px; min-width: 0; flex: 1; }
+  .video-list-row .vid-info { padding: 0; }
 
-  /* Settings */
-  .settings-wrap { max-width: 720px; display: flex; flex-direction: column; gap: 16px; }
-  .settings-wrap h1 { font-size: 26px; font-weight: 700; }
-  .settings-card { padding: 18px 20px; border-radius: var(--radius-md); background: var(--bg-card); border: 1px solid var(--border); }
+  /* Landscape Settings Layout (No ambient gradient) */
+  .settings-wrap { max-width: 1120px; display: flex; flex-direction: column; gap: 20px; }
+  .settings-head h1 { font-size: 26px; font-weight: 700; }
+  .settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+  .settings-card { padding: 20px 22px; border-radius: var(--radius-md); background: var(--bg-card); border: 1px solid var(--border); }
   .sc-title { font-size: 11.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-dim); margin-bottom: 14px; }
   .sc-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
   .sc-divider { height: 1px; background: var(--border); margin: 14px 0; }
@@ -1966,13 +2339,13 @@
   .status-pill.active { background: rgba(34, 197, 94, 0.16); color: var(--green); }
   .device-list { display: flex; flex-direction: column; gap: 8px; }
   .device-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 10px; background: var(--bg-input); }
-  .api-code { display: block; margin-top: 8px; padding: 10px 14px; border-radius: 10px; background: var(--bg-input); color: var(--video); font-size: 13px; }
+  .api-code { display: block; margin-top: 8px; padding: 10px 14px; border-radius: 10px; background: var(--bg-input); color: var(--video); font-size: 13px; word-break: break-all; }
   .api-endpoints { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
   .api-endpoints span { padding: 4px 10px; border-radius: 8px; background: var(--bg-input); font-size: 12px; color: var(--text-muted); }
   .empty-msg { padding: 42px 0; text-align: center; color: var(--text-dim); }
   .empty-inline { padding: 14px 0; font-size: 13.5px; color: var(--text-dim); }
 
-  /* YouTube Music-Style Bottom Player Bar (Bigger Icons + Grayout Loading State) */
+  /* YouTube Music-Style Bottom Player Bar + Smart Expanded Progress Bar */
   .ytm-bar {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 55; height: 82px;
     padding: 0 22px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 20px;
@@ -1983,9 +2356,75 @@
     filter: saturate(0.25);
     opacity: 0.72;
   }
-  .ytm-top-progress {
-    position: absolute; left: 0; right: 0; top: -3px; width: 100%; height: 4px !important; border-radius: 0 !important;
+
+  /* Smart 22px hit zone extending above & below the progress line (exact YT Music behavior!) */
+  .ytm-progress-hit {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -11px;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    z-index: 60;
+    touch-action: none;
   }
+  .ytm-progress-track {
+    position: relative;
+    width: 100%;
+    height: 3px;
+    background: var(--track-bg);
+    transition: height 0.14s ease;
+  }
+  .ytm-progress-hit.active .ytm-progress-track {
+    height: 5px;
+  }
+  .ytm-progress-ghost {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: rgba(255, 255, 255, 0.26);
+    pointer-events: none;
+  }
+  .ytm-progress-fill {
+    position: relative;
+    height: 100%;
+    pointer-events: none;
+  }
+  .ytm-progress-knob {
+    position: absolute;
+    right: -7px;
+    top: 50%;
+    transform: translateY(-50%) scale(0);
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--music);
+    border: 2px solid #fff;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+    transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .ytm-progress-hit.active .ytm-progress-knob {
+    transform: translateY(-50%) scale(1);
+  }
+  .ytm-hover-tip {
+    position: absolute;
+    bottom: 18px;
+    transform: translateX(-50%);
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: #181a24;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+    pointer-events: none;
+    white-space: nowrap;
+  }
+
   .ytm-bar-left { display: flex; align-items: center; gap: 10px; }
   .ytm-time { font-size: 12.5px; color: var(--text-muted); margin-left: 8px; }
   .ytm-bar-center {
@@ -2024,13 +2463,15 @@
     .shell { --sidebar-w: 200px; }
     .content { padding: 18px 18px 124px; }
     .pb-vol { width: 68px; }
+    .settings-grid { grid-template-columns: 1fr; }
   }
 
   /* Mobile */
   @media (max-width: 860px) {
     .shell { grid-template-columns: 1fr; }
     .sidebar { display: none; }
-    .topbar { padding: 10px 12px; }
+    .topbar { grid-template-columns: auto 1fr auto; padding: 10px 12px; gap: 8px; }
+    .header-back-btn span { display: none; }
     .content { padding: 14px 12px 156px; }
     .tr-album, .tr-idx, .ytm-time, .vol-hide { display: none; }
     .ytm-bar { bottom: 56px; height: 68px; padding: 0 12px; grid-template-columns: 1fr auto; gap: 10px; }
@@ -2038,8 +2479,9 @@
     .ytm-bar-center { margin: 0; justify-content: flex-start; max-width: none; }
     .mobile-only-play { display: inline-flex; }
     .music-grid { grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 10px; }
-    .folder-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+    .folder-icon-grid { grid-template-columns: 1fr; gap: 10px; }
     .video-grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
+    .vl-thumb { width: 118px; }
     .mobile-nav {
       position: fixed; left: 0; right: 0; bottom: 0; height: 56px; z-index: 40;
       display: grid; grid-template-columns: repeat(3, 1fr); background: var(--bg-sidebar); border-top: 1px solid var(--border);

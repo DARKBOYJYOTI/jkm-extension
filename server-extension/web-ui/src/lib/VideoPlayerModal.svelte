@@ -14,21 +14,29 @@
   let volume = $state(1);
   let muted = $state(false);
   let speed = $state(1);
-  let fitMode = $state('contain'); // 'contain' (Fit) | 'cover' (Fill) — no Stretch on web
+  let fitMode = $state('contain'); // 'contain' (Fit) | 'cover' (Fill)
   let showHud = $state(true);
   let isHoveringHud = $state(false);
   let isSeeking = $state(false);
+  let closing = $state(false);
 
-  // 0.5s debounced buffering spinner (matching JK Videos Android player)
+  // 0.5s debounced buffering spinner
   let isBuffering = $state(false);
   let bufferTimer = null;
 
-  // Audio & Subtitle tracks
+  // Center play/pause & wheel volume feedback pills
+  let centerIcon = $state(''); // '' | 'play' | 'pause'
+  let centerIconKey = $state(0);
+  let centerIconTimer = null;
+  let volHudText = $state('');
+  let volHudTimer = null;
+
+  // Audio, Subtitle & Speed menus
   let audioTracks = $state([]);
   let subtitleTracks = $state([]);
-  let activeAudioTrackIndex = $state(-1); // MediaExtractor track index
-  let activeSubtitleId = $state('off'); // 'off' | subtitle track id
-  let activeMenu = $state(null); // null | 'audio' | 'sub'
+  let activeAudioTrackIndex = $state(-1);
+  let activeSubtitleId = $state('off');
+  let activeMenu = $state(null); // null | 'audio' | 'sub' | 'speed'
   let useExternalAudio = $state(false);
   let extAudioUrl = $state('');
   let audioNotice = $state('');
@@ -50,6 +58,29 @@
   const activeAudioTrack = $derived(
     audioTracks.find((a) => a.index === activeAudioTrackIndex) || null
   );
+
+  function triggerClose() {
+    if (closing) return;
+    closing = true;
+    try {
+      videoEl?.pause();
+      extAudioEl?.pause();
+    } catch {}
+    setTimeout(() => onClose?.(), 150);
+  }
+
+  function flashCenterIcon(kind) {
+    centerIcon = kind;
+    centerIconKey += 1;
+    if (centerIconTimer) clearTimeout(centerIconTimer);
+    centerIconTimer = setTimeout(() => (centerIcon = ''), 520);
+  }
+
+  function flashVolumeHud(pct) {
+    volHudText = muted || pct === 0 ? 'Muted' : `Volume ${Math.round(pct)}%`;
+    if (volHudTimer) clearTimeout(volHudTimer);
+    volHudTimer = setTimeout(() => (volHudText = ''), 950);
+  }
 
   function startBufferDebounce() {
     if (bufferTimer) clearTimeout(bufferTimer);
@@ -102,6 +133,26 @@
     scheduleHideHud();
   }
 
+  function handleWheel(e) {
+    if (activeMenu) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.05 : -0.05;
+    const nextVol = Math.max(0, Math.min(1, (muted ? 0 : volume) + delta));
+    volume = Number(nextVol.toFixed(2));
+    muted = volume === 0;
+    if (videoEl) {
+      videoEl.volume = volume;
+      videoEl.muted = useExternalAudio ? true : muted;
+    }
+    if (extAudioEl) {
+      extAudioEl.volume = volume;
+      extAudioEl.muted = muted;
+    }
+    flashVolumeHud(volume * 100);
+    showHud = true;
+    scheduleHideHud();
+  }
+
   function syncExtAudio(forceSeek = false) {
     if (!useExternalAudio || !extAudioEl || !videoEl) return;
     extAudioEl.volume = muted ? 0 : volume;
@@ -125,7 +176,6 @@
     activeMenu = null;
     audioNotice = '';
 
-    // Track 0 and natively supported -> use native <video> audio directly
     if (track.order === 0 && track.browserSupported) {
       useExternalAudio = false;
       extAudioUrl = '';
@@ -140,7 +190,6 @@
       return;
     }
 
-    // Secondary audio track OR unsupported browser codec (AC3/EAC3/DTS) -> use server extracted/transcoded M4A
     loadingAudioTrack = true;
     audioNotice = track.browserSupported
       ? `Switching audio to ${track.label}…`
@@ -179,18 +228,34 @@
     scheduleHideHud();
   }
 
-  function togglePlay() {
-    if (!videoEl) return;
+  function selectSpeed(val) {
+    speed = val;
+    if (videoEl) videoEl.playbackRate = speed;
+    if (extAudioEl) extAudioEl.playbackRate = speed;
+    activeMenu = null;
+    showHud = true;
+    scheduleHideHud();
+  }
+
+  function handleVideoCanvasClick() {
     if (activeMenu) {
       activeMenu = null;
+      scheduleHideHud();
       return;
     }
+    togglePlay();
+  }
+
+  function togglePlay() {
+    if (!videoEl) return;
     if (videoEl.paused) {
       videoEl.play().catch(() => {});
       if (useExternalAudio) extAudioEl?.play().catch(() => {});
+      flashCenterIcon('play');
     } else {
       videoEl.pause();
       if (useExternalAudio) extAudioEl?.pause();
+      flashCenterIcon('pause');
     }
     showHud = true;
     scheduleHideHud();
@@ -236,15 +301,7 @@
     muted = !muted;
     if (videoEl) videoEl.muted = useExternalAudio ? true : muted;
     if (extAudioEl) extAudioEl.muted = muted;
-    showHud = true;
-    scheduleHideHud();
-  }
-
-  function cycleSpeed() {
-    const idx = speeds.indexOf(speed);
-    speed = speeds[(idx + 1) % speeds.length];
-    if (videoEl) videoEl.playbackRate = speed;
-    if (extAudioEl) extAudioEl.playbackRate = speed;
+    flashVolumeHud(muted ? 0 : volume * 100);
     showHud = true;
     scheduleHideHud();
   }
@@ -283,12 +340,39 @@
     } catch {}
   }
 
+  function updateVideoMediaSession() {
+    if (!('mediaSession' in navigator) || !video) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: video.title,
+        artist: video.folder || 'JK Videos',
+        album: 'JK Videos',
+        artwork: video.thumbUrl
+          ? [{ src: `${window.location.origin}${mediaUrl(video.thumbUrl)}`, sizes: '640x360', type: 'image/jpeg' }]
+          : []
+      });
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+      navigator.mediaSession.setActionHandler('play', () => {
+        videoEl?.play().catch(() => {});
+        if (useExternalAudio) extAudioEl?.play().catch(() => {});
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        videoEl?.pause();
+        if (useExternalAudio) extAudioEl?.pause();
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', () => seekBy(-10));
+      navigator.mediaSession.setActionHandler('seekforward', () => seekBy(10));
+      navigator.mediaSession.setActionHandler('previoustrack', null);
+      navigator.mediaSession.setActionHandler('nexttrack', null);
+    } catch {}
+  }
+
   function onKeyDown(e) {
     if (e.target.tagName === 'INPUT') return;
     if (e.key === 'Escape') {
       if (activeMenu) activeMenu = null;
       else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-      else onClose?.();
+      else triggerClose();
     } else if (e.key === ' ' || e.key.toLowerCase() === 'k') {
       e.preventDefault();
       togglePlay();
@@ -298,6 +382,20 @@
     } else if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
       e.preventDefault();
       seekBy(10);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      volume = Number(Math.min(1, (muted ? 0 : volume) + 0.05).toFixed(2));
+      muted = false;
+      if (videoEl) { videoEl.volume = volume; videoEl.muted = useExternalAudio; }
+      if (extAudioEl) { extAudioEl.volume = volume; extAudioEl.muted = false; }
+      flashVolumeHud(volume * 100);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      volume = Number(Math.max(0, volume - 0.05).toFixed(2));
+      muted = volume === 0;
+      if (videoEl) { videoEl.volume = volume; videoEl.muted = useExternalAudio || muted; }
+      if (extAudioEl) { extAudioEl.volume = volume; extAudioEl.muted = muted; }
+      flashVolumeHud(volume * 100);
     } else if (e.key.toLowerCase() === 'f') {
       toggleFullscreen();
     } else if (e.key.toLowerCase() === 'm') {
@@ -309,15 +407,14 @@
     window.addEventListener('keydown', onKeyDown);
     startBufferDebounce();
     scheduleHideHud();
+    updateVideoMediaSession();
 
-    // Load audio & subtitle tracks from server
     try {
       const info = await apiFetch(`/api/v1/videos/${video.id}/tracks`);
       audioTracks = info.audioTracks || [];
       subtitleTracks = info.subtitleTracks || [];
 
       if (subtitleTracks.length > 0) {
-        // Auto-select first external subtitle if present
         const extSub = subtitleTracks.find((s) => s.source === 'external');
         if (extSub) activeSubtitleId = extSub.id;
       }
@@ -325,7 +422,6 @@
       if (audioTracks.length > 0) {
         const primary = audioTracks[0];
         activeAudioTrackIndex = primary.index;
-        // Automatically enable server audio conversion fallback if primary audio track is AC3/EAC3/DTS!
         if (!primary.browserSupported) {
           selectAudioTrack(primary);
         }
@@ -336,6 +432,8 @@
   onDestroy(() => {
     clearHideTimer();
     clearBufferDebounce();
+    if (centerIconTimer) clearTimeout(centerIconTimer);
+    if (volHudTimer) clearTimeout(volHudTimer);
     window.removeEventListener('keydown', onKeyDown);
   });
 </script>
@@ -352,10 +450,12 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="vp-backdrop"
+  class:closing
   class:cursor-hidden={!showHud}
   bind:this={containerEl}
   onmousemove={handleCanvasMouseMove}
   ontouchstart={handleCanvasMouseMove}
+  onwheel={handleWheel}
 >
   <!-- svelte-ignore a11y_media_has_caption -->
   <video
@@ -366,18 +466,20 @@
     autoplay
     playsinline
     muted={useExternalAudio ? true : muted}
-    onclick={togglePlay}
+    onclick={handleVideoCanvasClick}
     ondblclick={toggleFullscreen}
     onplay={() => {
       isPlaying = true;
       clearBufferDebounce();
       syncExtAudio(false);
+      updateVideoMediaSession();
       scheduleHideHud();
     }}
     onpause={() => {
       isPlaying = false;
       clearBufferDebounce();
       if (useExternalAudio) extAudioEl?.pause();
+      updateVideoMediaSession();
       showHud = true;
       clearHideTimer();
     }}
@@ -390,6 +492,7 @@
     oncanplay={clearBufferDebounce}
     onloadedmetadata={() => {
       duration = videoEl?.duration || (video.durationMs || 0) / 1000;
+      updateVideoMediaSession();
     }}
     ontimeupdate={() => {
       if (!isSeeking) currentTime = videoEl?.currentTime || 0;
@@ -413,6 +516,29 @@
     {/if}
   </video>
 
+  <!-- Center Play/Pause Visual Feedback Icon -->
+  {#if centerIcon && !isBuffering && !playbackError}
+    {#key centerIconKey}
+      <div class="vp-center-pop">
+        {#if centerIcon === 'play'}
+          <svg viewBox="0 0 24 24" width="38" height="38" fill="currentColor">
+            <path d="M7 4.5v15l13-7.5z" />
+          </svg>
+        {:else}
+          <svg viewBox="0 0 24 24" width="38" height="38" fill="currentColor">
+            <rect x="6" y="4" width="4.5" height="16" rx="1.5" />
+            <rect x="13.5" y="4" width="4.5" height="16" rx="1.5" />
+          </svg>
+        {/if}
+      </div>
+    {/key}
+  {/if}
+
+  <!-- Wheel Volume HUD Pill -->
+  {#if volHudText}
+    <div class="vp-vol-pill">{volHudText}</div>
+  {/if}
+
   {#if (isBuffering || loadingAudioTrack) && !playbackError}
     <div class="vp-loader">
       <div class="spinner"></div>
@@ -435,7 +561,7 @@
     </div>
   {/if}
 
-  <!-- Top HUD -->
+  <!-- Top HUD (Stronger dark gradient for white scenes) -->
   <div
     class="vp-top"
     class:hidden={!showHud}
@@ -443,7 +569,7 @@
     onmouseleave={handleHudLeave}
   >
     <div class="vp-top-left">
-      <button class="vp-icon-btn" onclick={onClose} title="Close (Esc)" aria-label="Close video">
+      <button class="vp-icon-btn" onclick={triggerClose} title="Close (Esc)" aria-label="Close video">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2">
           <path d="M19 12H5M12 19l-7-7 7-7" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
@@ -466,8 +592,10 @@
     </div>
   </div>
 
-  <!-- Audio / Subtitle Popover Menu -->
+  <!-- Click-outside backdrop when any popover menu is open -->
   {#if activeMenu}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div class="vp-menu-scrim" onclick={() => { activeMenu = null; scheduleHideHud(); }}></div>
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div
       class="vp-popover"
@@ -514,11 +642,23 @@
         {#if !subtitleTracks.length}
           <div class="vp-pop-empty">No external or embedded subtitles found</div>
         {/if}
+      {:else if activeMenu === 'speed'}
+        <div class="vp-pop-title">Playback Speed</div>
+        {#each speeds as s}
+          <button
+            class="vp-pop-item"
+            class:selected={speed === s}
+            onclick={() => selectSpeed(s)}
+          >
+            <span>{s === 1 ? '1x (Normal)' : `${s}x`}</span>
+            {#if speed === s}<em>✓</em>{/if}
+          </button>
+        {/each}
       {/if}
     </div>
   {/if}
 
-  <!-- Bottom HUD -->
+  <!-- Bottom HUD (Stronger dark gradient for white scenes) -->
   <div
     class="vp-bottom"
     class:hidden={!showHud}
@@ -534,7 +674,7 @@
         max={duration || 1}
         step="0.25"
         value={currentTime}
-        style="--pct: {seekPct}%; --fill: #6366f1; --track-bg: rgba(255,255,255,0.24);"
+        style="--pct: {seekPct}%; --fill: #6366f1; --track-bg: rgba(255,255,255,0.28);"
         onpointerdown={() => {
           isSeeking = true;
           clearHideTimer();
@@ -584,7 +724,7 @@
             max="1"
             step="0.02"
             value={muted ? 0 : volume}
-            style="--pct: {volPct}%; --fill: #6366f1; --track-bg: rgba(255,255,255,0.24);"
+            style="--pct: {volPct}%; --fill: #6366f1; --track-bg: rgba(255,255,255,0.28);"
             oninput={handleVolumeInput}
           />
         </div>
@@ -607,7 +747,14 @@
         >
           CC
         </button>
-        <button class="vp-chip" onclick={cycleSpeed} title="Playback Speed">{speed}x</button>
+        <button
+          class="vp-chip"
+          class:active={activeMenu === 'speed' || speed !== 1}
+          onclick={() => (activeMenu = activeMenu === 'speed' ? null : 'speed')}
+          title="Playback Speed"
+        >
+          {speed}x
+        </button>
         <button class="vp-chip" onclick={toggleFit} title="Fit / Fill">{fitLabel}</button>
         <button class="vp-chip hide-sm" onclick={togglePip} title="Picture in Picture">PiP</button>
         <button class="vp-icon-btn" onclick={toggleFullscreen} title="Fullscreen (F)" aria-label="Fullscreen">
@@ -630,7 +777,15 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    animation: vpFadeIn 0.16s ease both;
   }
+  .vp-backdrop.closing {
+    animation: vpFadeOut 0.15s ease forwards;
+    pointer-events: none;
+  }
+  @keyframes vpFadeIn { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes vpFadeOut { from { opacity: 1; } to { opacity: 0; } }
+
   .vp-backdrop.cursor-hidden {
     cursor: none;
   }
@@ -639,6 +794,45 @@
     height: 100%;
     background: #000;
   }
+
+  .vp-center-pop {
+    position: absolute;
+    z-index: 6;
+    width: 78px;
+    height: 78px;
+    border-radius: 50%;
+    background: rgba(10, 12, 20, 0.72);
+    border: 1.5px solid rgba(255, 255, 255, 0.22);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    pointer-events: none;
+    animation: centerPop 0.52s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  @keyframes centerPop {
+    0% { opacity: 0; transform: scale(0.72); }
+    25% { opacity: 1; transform: scale(1.04); }
+    70% { opacity: 1; transform: scale(1); }
+    100% { opacity: 0; transform: scale(1.18); }
+  }
+
+  .vp-vol-pill {
+    position: absolute;
+    top: 84px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 6;
+    padding: 8px 16px;
+    border-radius: 99px;
+    background: rgba(10, 12, 20, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    font-size: 13px;
+    font-weight: 700;
+    color: #fff;
+    pointer-events: none;
+  }
+
   .vp-loader {
     position: absolute;
     padding: 18px;
@@ -659,7 +853,7 @@
 
   .vp-notice {
     position: absolute;
-    top: 76px;
+    top: 84px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 5;
@@ -669,7 +863,7 @@
     gap: 12px;
     padding: 10px 16px;
     border-radius: 14px;
-    background: rgba(15, 23, 42, 0.9);
+    background: rgba(15, 23, 42, 0.92);
     border: 1px solid rgba(129, 140, 248, 0.45);
     font-size: 13px;
     color: #e2e8f0;
@@ -697,25 +891,28 @@
     line-height: 1.5;
   }
 
+  /* Stronger black gradients so HUD stays crisp even on bright/white videos */
   .vp-top,
   .vp-bottom {
     position: absolute;
     left: 0;
     right: 0;
-    padding: 18px 24px;
+    z-index: 7;
     transition: opacity 0.2s ease;
   }
   .vp-top {
     top: 0;
+    padding: 20px 24px 44px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 14px;
-    background: linear-gradient(180deg, rgba(0, 0, 0, 0.82), transparent);
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.94) 0%, rgba(0, 0, 0, 0.62) 55%, transparent 100%);
   }
   .vp-bottom {
     bottom: 0;
-    background: linear-gradient(0deg, rgba(0, 0, 0, 0.88), transparent);
+    padding: 46px 24px 20px;
+    background: linear-gradient(0deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0.68) 58%, transparent 100%);
   }
   .hidden {
     opacity: 0;
@@ -736,36 +933,44 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
   }
   .vp-meta {
     display: flex;
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: #cbd5e1;
+    color: #e2e8f0;
     margin-top: 2px;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
   }
   .badge {
     padding: 1px 6px;
     border-radius: 6px;
-    background: rgba(99, 102, 241, 0.35);
-    border: 1px solid rgba(129, 140, 248, 0.45);
+    background: rgba(99, 102, 241, 0.42);
+    border: 1px solid rgba(129, 140, 248, 0.5);
     font-size: 10.5px;
     font-weight: 700;
   }
   .vp-pill-btn {
     padding: 8px 14px;
     border-radius: 12px;
-    background: rgba(255, 255, 255, 0.12);
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.18);
     color: #fff;
     font-size: 12.5px;
     font-weight: 600;
     white-space: nowrap;
   }
-  .vp-pill-btn:hover { background: rgba(255, 255, 255, 0.2); }
+  .vp-pill-btn:hover { background: rgba(255, 255, 255, 0.22); }
   .vp-pill-btn.primary { background: #6366f1; border-color: #818cf8; }
 
+  .vp-menu-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 9;
+    background: transparent;
+  }
   .vp-popover {
     position: absolute;
     right: 24px;
@@ -815,7 +1020,7 @@
     margin-bottom: 12px;
   }
   .vp-seek { flex: 1; }
-  .time-lbl { font-size: 12px; color: #e2e8f0; min-width: 44px; text-align: center; }
+  .time-lbl { font-size: 12.5px; font-weight: 600; color: #f8fafc; min-width: 44px; text-align: center; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9); }
 
   .vp-ctrl-row {
     display: flex;
@@ -840,7 +1045,7 @@
     align-items: center;
     justify-content: center;
   }
-  .vp-icon-btn:hover { background: rgba(255, 255, 255, 0.14); }
+  .vp-icon-btn:hover { background: rgba(255, 255, 255, 0.16); }
   .vp-play-btn {
     width: 44px;
     height: 44px;
@@ -860,16 +1065,17 @@
   .vp-chip {
     padding: 6px 11px;
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.12);
-    color: #e2e8f0;
+    background: rgba(255, 255, 255, 0.14);
+    color: #f1f5f9;
     font-size: 12.5px;
     font-weight: 600;
   }
-  .vp-chip:hover { background: rgba(255, 255, 255, 0.22); }
+  .vp-chip:hover { background: rgba(255, 255, 255, 0.24); }
   .vp-chip.active { background: #6366f1; color: #fff; }
 
   @media (max-width: 680px) {
-    .vp-top, .vp-bottom { padding: 12px 14px; }
+    .vp-top { padding: 14px 14px 36px; }
+    .vp-bottom { padding: 36px 14px 14px; }
     .vp-vol, .hide-sm { display: none; }
     .vp-popover { right: 14px; bottom: 88px; }
   }

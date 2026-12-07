@@ -44,7 +44,15 @@
 
   <!-- Top Bar (Desktop + Mobile): Left-top minimize chevron -->
   <div class="ytm-np-top">
-    <button class="np-chev" onclick={onClose} aria-label="Minimize player" title="Minimize player">
+    <button
+      class="np-chev"
+      onclick={() => {
+        if (mobileQueueOpen) mobileQueueOpen = false;
+        else onClose?.();
+      }}
+      aria-label="Minimize player"
+      title={mobileQueueOpen ? 'Back to Player' : 'Minimize player'}
+    >
       <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.4">
         <path d="M6 9l6 6 6-6" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
@@ -63,7 +71,7 @@
   </div>
 
   <!-- Main Responsive Split Layout (YouTube Music Desktop + Tablet + Mobile) -->
-  <div class="ytm-np-grid">
+  <div class="ytm-np-grid" class:mobile-queue-active={mobileQueueOpen}>
     <!-- Left / Main Large Artwork & Mobile Controls -->
     <div class="ytm-np-left">
       <div class="ytm-np-art">
@@ -115,13 +123,13 @@
           </button>
         </div>
 
-        <button class="np-upnext-toggle" onclick={() => (mobileQueueOpen = !mobileQueueOpen)}>
-          UP NEXT ({queue.length}) {mobileQueueOpen ? '▾' : '▴'}
+        <button class="np-upnext-toggle" onclick={() => (mobileQueueOpen = true)}>
+          UP NEXT ({queue.length}) ▴
         </button>
       </div>
     </div>
 
-    <!-- Right Panel: UP NEXT Queue -->
+    <!-- Right Panel: UP NEXT Queue (Split on Desktop, Dedicated Clean Drawer on Mobile/Narrow Window) -->
     <aside class="ytm-np-right" class:mobile-open={mobileQueueOpen}>
       <div class="upnext-header">
         <div class="upnext-tab active">UP NEXT</div>
@@ -132,6 +140,7 @@
             <span class="radio-tag">🌐 Auto Radio</span>
           {/if}
           <span class="tabular">{queue.length} tracks</span>
+          <button class="mobile-q-close" onclick={() => (mobileQueueOpen = false)}>Player ▾</button>
         </div>
       </div>
 
@@ -252,7 +261,6 @@
     height: 100%;
     min-height: 0;
   }
-  /* Large YouTube Music-style artwork */
   .ytm-np-art {
     width: min(540px, 64vh, 100%);
     aspect-ratio: 1;
@@ -282,6 +290,7 @@
     padding-bottom: 12px;
     border-bottom: 1px solid rgba(255, 255, 255, 0.1);
     margin-bottom: 10px;
+    flex-shrink: 0;
   }
   .upnext-tab {
     font-size: 13px;
@@ -296,6 +305,15 @@
     gap: 10px;
     font-size: 12px;
     color: #94a3b8;
+  }
+  .mobile-q-close {
+    display: none;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
   }
   .radio-tag {
     padding: 3px 8px;
@@ -370,23 +388,33 @@
     .ytm-np-art { width: min(400px, 54vh, 100%); }
   }
 
+  /* Narrow / Mobile: clean switch between Player and Full-Height Queue (Zero Overlap!) */
   @media (max-width: 860px) {
     .ytm-np { left: 0; bottom: 0; z-index: 70; }
     .ytm-np-grid {
-      grid-template-columns: 1fr;
+      display: flex;
+      flex-direction: column;
       padding: 10px 22px 24px;
       gap: 0;
       overflow-y: auto;
-      align-items: flex-start;
+      align-items: center;
     }
-    .ytm-np-left { height: auto; }
-    .ytm-np-art { width: min(340px, 80vw); }
+    .ytm-np-left {
+      width: 100%;
+      height: auto;
+      flex: 1;
+      justify-content: center;
+    }
+    .ytm-np-grid.mobile-queue-active .ytm-np-left {
+      display: none;
+    }
+    .ytm-np-art { width: min(320px, 74vw, 42vh); }
     .ytm-np-mobile-controls {
       display: flex;
       flex-direction: column;
     }
-    .np-m-title { font-size: 20px; font-weight: 700; }
-    .np-m-artist { font-size: 14px; color: #cbd5e1; margin-top: 4px; }
+    .np-m-title { font-size: 20px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .np-m-artist { font-size: 14px; color: #cbd5e1; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .np-m-seek { margin-top: 18px; }
     .np-m-seek input { width: 100%; }
     .np-m-times {
@@ -406,8 +434,8 @@
     .np-t-btn.lg { font-size: 26px; color: #fff; }
     .np-t-btn.lit { color: #f43f5e; }
     .np-play-big {
-      width: 66px;
-      height: 66px;
+      width: 64px;
+      height: 64px;
       border-radius: 50%;
       background: #fff;
       color: #07080c;
@@ -417,9 +445,9 @@
     }
     .np-upnext-toggle {
       margin-top: 20px;
-      padding: 10px 14px;
+      padding: 11px 14px;
       border-radius: 12px;
-      background: rgba(255, 255, 255, 0.08);
+      background: rgba(255, 255, 255, 0.09);
       color: #fff;
       font-size: 12.5px;
       font-weight: 700;
@@ -427,12 +455,13 @@
     }
     .ytm-np-right {
       display: none;
+      width: 100%;
+      flex: 1;
+      min-height: 0;
       border-left: none;
       padding-left: 0;
-      margin-top: 16px;
-      height: auto;
-      max-height: 45vh;
     }
     .ytm-np-right.mobile-open { display: flex; }
+    .mobile-q-close { display: inline-flex; }
   }
 </style>

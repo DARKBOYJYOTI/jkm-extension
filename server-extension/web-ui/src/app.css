@@ -78,12 +78,23 @@ button,
 input {
   font-family: var(--font);
   color: inherit;
+  outline: none;
+}
+
+button:focus,
+button:focus-visible,
+[role='button']:focus,
+[role='button']:focus-visible,
+input:focus,
+input:focus-visible {
+  outline: none;
 }
 
 button {
   cursor: pointer;
   border: none;
   background: transparent;
+  user-select: none;
 }
 
 .tabular {
