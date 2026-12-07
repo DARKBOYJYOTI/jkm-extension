@@ -41,9 +41,19 @@
   let musicSearchQuery = $state('');
   let videoSearchQuery = $state('');
 
-  // Responsive Quick Picks auto-fill column count
-  let qpContainerEl = $state(null);
-  let qpCols = $state(3);
+  // Responsive auto-fill container width (exact full rows with zero trailing empty gaps)
+  let homeContainerEl = $state(null);
+  let homeWidth = $state(1200);
+  const qpCols = $derived(Math.max(1, Math.floor((homeWidth + 14) / 314)));
+  const cardCols = $derived(Math.max(2, Math.floor((homeWidth + 14) / 170)));
+
+  function fitFullRows(list, cols, maxRows = 2) {
+    if (!list?.length) return [];
+    const c = Math.max(1, cols);
+    const capped = Math.min(list.length, c * maxRows);
+    const fullRows = Math.floor(capped / c);
+    return fullRows >= 1 ? list.slice(0, fullRows * c) : list.slice(0, capped);
+  }
 
   // Video View & Sort Preferences
   let showViewSortModal = $state(false);
@@ -140,58 +150,39 @@
   const mixedQuickPicks = $derived.by(() => {
     const out = [];
     const seen = new Set();
-    const online = onlineQuickPicks.slice(0, 12);
+    const online = onlineQuickPicks.slice(0, 14);
     const localPool = [...recentlyPlayed.filter((t) => !t.isOnline), ...mostPlayed.filter((t) => !t.isOnline), ...tracks];
     const local = [];
     for (const t of localPool) {
       if (seen.has(String(t.id))) continue;
       seen.add(String(t.id));
       local.push(t);
-      if (local.length >= 12) break;
+      if (local.length >= 14) break;
     }
     const maxLen = Math.max(online.length, local.length);
-    for (let i = 0; i < maxLen && out.length < 16; i++) {
+    for (let i = 0; i < maxLen && out.length < 24; i++) {
       if (i < online.length) out.push(online[i]);
-      if (out.length < 16 && i < local.length) out.push(local[i]);
+      if (out.length < 24 && i < local.length) out.push(local[i]);
     }
     return out;
   });
 
-  // Snap Quick Picks item count to an exact multiple of visible columns so rows are always 100% full
-  const visibleQuickPicks = $derived.by(() => {
-    const total = mixedQuickPicks.length;
-    if (!total) return [];
-    const cols = Math.max(1, qpCols);
-    const targetRows = cols >= 4 ? 3 : 4;
-    const desired = cols * targetRows;
-    if (total <= desired) {
-      const fullRows = Math.floor(total / cols);
-      return fullRows >= 1 ? mixedQuickPicks.slice(0, fullRows * cols) : mixedQuickPicks;
-    }
-    return mixedQuickPicks.slice(0, desired);
-  });
+  // Snap Quick Picks item count to exact full rows for current screen width
+  const visibleQuickPicks = $derived(fitFullRows(mixedQuickPicks, qpCols, qpCols >= 4 ? 3 : 4));
 
   $effect(() => {
-    const el = qpContainerEl;
+    const el = homeContainerEl;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const updateCols = () => {
-      const w = el.clientWidth || 0;
-      qpCols = Math.max(1, Math.floor((w + 14) / 314));
+    const updateW = () => {
+      if (el.clientWidth > 0) homeWidth = el.clientWidth;
     };
-    updateCols();
-    const ro = new ResizeObserver(updateCols);
+    updateW();
+    const ro = new ResizeObserver(updateW);
     ro.observe(el);
     return () => ro.disconnect();
   });
 
-  function scrollShelf(id, dir) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    const step = Math.max(260, Math.floor(el.clientWidth * 0.78));
-    el.scrollBy({ left: dir * step, behavior: 'smooth' });
-  }
-
-  // Recently Added Albums & Artists (by newest track dateAdded)
+  // Recently Added Albums & Artists (by newest track dateAdded — pool of 24, snapped to full rows!)
   const recentlyAddedAlbums = $derived.by(() => {
     const map = new Map();
     for (const t of tracks) {
@@ -202,7 +193,7 @@
       entry.trackCount += 1;
       if ((t.dateAdded || 0) > entry.latest) entry.latest = t.dateAdded || 0;
     }
-    return [...map.values()].sort((a, b) => b.latest - a.latest).slice(0, 16);
+    return [...map.values()].sort((a, b) => b.latest - a.latest).slice(0, 24);
   });
 
   const recentlyAddedArtists = $derived.by(() => {
@@ -225,16 +216,24 @@
     }
     return [...map.values()]
       .sort((a, b) => b.latest - a.latest)
-      .slice(0, 16)
+      .slice(0, 24)
       .map((x) => ({ name: x.name, artUrl: x.artUrl, trackCount: x.trackCount, albumCount: x.albums.size }));
   });
 
   const topAlbums = $derived(
-    [...albums].sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0)).slice(0, 16)
+    [...albums].sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0)).slice(0, 24)
   );
   const topArtists = $derived(
-    [...artists].sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0)).slice(0, 16)
+    [...artists].sort((a, b) => (b.trackCount || 0) - (a.trackCount || 0)).slice(0, 24)
   );
+
+  // Auto-fitted Home Grids (exact multiples of cardCols — 0 half-empty rows at any screen width!)
+  const homeNewReleases = $derived(fitFullRows(onlineAlbums, cardCols, 2));
+  const homeTrending = $derived(fitFullRows(onlineTrending, cardCols, 2));
+  const homeRecAlbums = $derived(fitFullRows(recentlyAddedAlbums, cardCols, 2));
+  const homeRecArtists = $derived(fitFullRows(recentlyAddedArtists, cardCols, 2));
+  const homeTopArtists = $derived(fitFullRows(topArtists, cardCols, 2));
+  const homeTopAlbums = $derived(fitFullRows(topAlbums, cardCols, 2));
 
   const currentVideoScopeKey = $derived(
     selectedVideoFolder ? `folder:${selectedVideoFolder}` : videoSubTab === 'all' ? 'all_videos' : 'folders'
@@ -1498,7 +1497,7 @@
 
           {:else}
             <!-- UNIFIED FULL-WIDTH JK MUSIC HOME -->
-            <div class="music-home-full">
+            <div class="music-home-full" bind:this={homeContainerEl}>
                 <!-- 1. Mood Chips Bar (Single Clean Row) -->
                 {#if onlineAvailable}
                   <div class="mood-bar">
@@ -1585,11 +1584,11 @@
                         </div>
                       </div>
                       {#if loadingOnlineHome && !visibleQuickPicks.length}
-                        <div class="qp-grid" bind:this={qpContainerEl}>
+                        <div class="qp-grid">
                           {#each [1, 2, 3, 4, 5, 6] as _}<div class="sk-row"></div>{/each}
                         </div>
                       {:else}
-                        <div class="qp-grid" bind:this={qpContainerEl}>
+                        <div class="qp-grid">
                           {#each visibleQuickPicks as tr, idx (tr.id)}
                             <div
                               class="track-row"
@@ -1710,24 +1709,20 @@
                     </div>
                   </section>
 
-                  <!-- 5. New Releases (🌐 Online Albums — Responsive Auto-Fill Shelf) -->
-                  {#if onlineAvailable && (onlineAlbums.length || loadingOnlineHome)}
+                  <!-- 5. New Releases (🌐 Online Albums — Exact Full Responsive Grid!) -->
+                  {#if onlineAvailable && (homeNewReleases.length || loadingOnlineHome)}
                     <section class="section">
                       <div class="sec-head">
                         <h2><span class="globe-badge">🌐</span> New Releases</h2>
-                        <div class="shelf-arrows">
-                          <button class="shelf-btn" aria-label="Scroll left" onclick={() => scrollShelf('shelf-new-rel', -1)}>‹</button>
-                          <button class="shelf-btn" aria-label="Scroll right" onclick={() => scrollShelf('shelf-new-rel', 1)}>›</button>
-                        </div>
                       </div>
-                      {#if loadingOnlineHome && !onlineAlbums.length}
-                        <div class="shelf-row">
-                          {#each [1, 2, 3, 4, 5, 6, 7, 8] as _}<div class="sk-card shelf-card"></div>{/each}
+                      {#if loadingOnlineHome && !homeNewReleases.length}
+                        <div class="music-grid">
+                          {#each Array(cardCols) as _}<div class="sk-card"></div>{/each}
                         </div>
                       {:else}
-                        <div class="shelf-row" id="shelf-new-rel">
-                          {#each onlineAlbums as alb (alb.id)}
-                            <button class="music-card shelf-card" onclick={() => openOnlineAlbum(alb)}>
+                        <div class="music-grid">
+                          {#each homeNewReleases as alb (alb.id)}
+                            <button class="music-card" onclick={() => openOnlineAlbum(alb)}>
                               <div class="art-wrap">
                                 <MediaImage src={alb.artworkUrl} alt={alb.title} />
                                 <span class="globe-corner">🌐</span>
@@ -1742,31 +1737,27 @@
                     </section>
                   {/if}
 
-                  <!-- 6. Trending Now (🌐 Online Trending — Responsive Auto-Fill Shelf) -->
-                  {#if onlineAvailable && (onlineTrending.length || loadingOnlineHome)}
+                  <!-- 6. Trending Now (🌐 Online Trending — Exact Full Responsive Grid!) -->
+                  {#if onlineAvailable && (homeTrending.length || loadingOnlineHome)}
                     <section class="section">
                       <div class="sec-head">
                         <h2><span class="globe-badge">🌐</span> Trending Now</h2>
-                        <div class="action-row">
-                          {#if onlineTrending.length}
+                        {#if onlineTrending.length}
+                          <div class="action-row">
                             <button class="ghost-btn" onclick={() => playFromList(onlineTrending, 0, 'Trending Now')}>▶ Play All</button>
                             <button class="ghost-btn" onclick={() => shufflePlayList(onlineTrending, 'Trending Now')}>⇄ Shuffle</button>
-                          {/if}
-                          <div class="shelf-arrows">
-                            <button class="shelf-btn" aria-label="Scroll left" onclick={() => scrollShelf('shelf-trending', -1)}>‹</button>
-                            <button class="shelf-btn" aria-label="Scroll right" onclick={() => scrollShelf('shelf-trending', 1)}>›</button>
                           </div>
-                        </div>
+                        {/if}
                       </div>
-                      {#if loadingOnlineHome && !onlineTrending.length}
-                        <div class="shelf-row">
-                          {#each [1, 2, 3, 4, 5, 6, 7, 8] as _}<div class="sk-card shelf-card"></div>{/each}
+                      {#if loadingOnlineHome && !homeTrending.length}
+                        <div class="music-grid">
+                          {#each Array(cardCols) as _}<div class="sk-card"></div>{/each}
                         </div>
                       {:else}
-                        <div class="shelf-row" id="shelf-trending">
-                          {#each onlineTrending as tr (tr.id)}
+                        <div class="music-grid">
+                          {#each homeTrending as tr (tr.id)}
                             <button
-                              class="music-card shelf-card"
+                              class="music-card"
                               class:playing={currentTrack?.id === tr.id}
                               onclick={() => playOnlineTrackWithRadio(tr)}
                               oncontextmenu={(e) => openSongContextMenu(e, tr)}
@@ -1786,22 +1777,16 @@
                   {/if}
 
                   <!-- 7. Recently Added Albums -->
-                  {#if recentlyAddedAlbums.length}
+                  {#if homeRecAlbums.length}
                     <section class="section">
                       <div class="sec-head">
                         <h2>Recently Added Albums</h2>
-                        <div class="action-row">
-                          <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'albums')}>See all ({albums.length})</button>
-                          <div class="shelf-arrows">
-                            <button class="shelf-btn" aria-label="Scroll left" onclick={() => scrollShelf('shelf-rec-alb', -1)}>‹</button>
-                            <button class="shelf-btn" aria-label="Scroll right" onclick={() => scrollShelf('shelf-rec-alb', 1)}>›</button>
-                          </div>
-                        </div>
+                        <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'albums')}>See all ({albums.length})</button>
                       </div>
-                      <div class="shelf-row" id="shelf-rec-alb">
-                        {#each recentlyAddedAlbums as alb (alb.name)}
+                      <div class="music-grid">
+                        {#each homeRecAlbums as alb (alb.name)}
                           <button
-                            class="music-card shelf-card"
+                            class="music-card"
                             onclick={() =>
                               openLocalCollection(
                                 alb.name,
@@ -1822,22 +1807,16 @@
                   {/if}
 
                   <!-- 8. Recently Added Artists (Web-Fetched Artist Photos!) -->
-                  {#if recentlyAddedArtists.length}
+                  {#if homeRecArtists.length}
                     <section class="section">
                       <div class="sec-head">
                         <h2>Recently Added Artists</h2>
-                        <div class="action-row">
-                          <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'artists')}>See all ({artists.length})</button>
-                          <div class="shelf-arrows">
-                            <button class="shelf-btn" aria-label="Scroll left" onclick={() => scrollShelf('shelf-rec-art', -1)}>‹</button>
-                            <button class="shelf-btn" aria-label="Scroll right" onclick={() => scrollShelf('shelf-rec-art', 1)}>›</button>
-                          </div>
-                        </div>
+                        <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'artists')}>See all ({artists.length})</button>
                       </div>
-                      <div class="shelf-row" id="shelf-rec-art">
-                        {#each recentlyAddedArtists as art (art.name)}
+                      <div class="music-grid">
+                        {#each homeRecArtists as art (art.name)}
                           <button
-                            class="music-card shelf-card"
+                            class="music-card"
                             onclick={() =>
                               openLocalCollection(
                                 art.name,
@@ -1858,22 +1837,16 @@
                   {/if}
 
                   <!-- 9. Top Artists (Web-Fetched Artist Photos!) -->
-                  {#if topArtists.length}
+                  {#if homeTopArtists.length}
                     <section class="section">
                       <div class="sec-head">
                         <h2>Top Artists</h2>
-                        <div class="action-row">
-                          <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'artists')}>See all ({artists.length})</button>
-                          <div class="shelf-arrows">
-                            <button class="shelf-btn" aria-label="Scroll left" onclick={() => scrollShelf('shelf-top-art', -1)}>‹</button>
-                            <button class="shelf-btn" aria-label="Scroll right" onclick={() => scrollShelf('shelf-top-art', 1)}>›</button>
-                          </div>
-                        </div>
+                        <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'artists')}>See all ({artists.length})</button>
                       </div>
-                      <div class="shelf-row" id="shelf-top-art">
-                        {#each topArtists as art (art.name)}
+                      <div class="music-grid">
+                        {#each homeTopArtists as art (art.name)}
                           <button
-                            class="music-card shelf-card"
+                            class="music-card"
                             onclick={() =>
                               openLocalCollection(
                                 art.name,
@@ -1894,22 +1867,16 @@
                   {/if}
 
                   <!-- 10. Top Albums -->
-                  {#if topAlbums.length}
+                  {#if homeTopAlbums.length}
                     <section class="section">
                       <div class="sec-head">
                         <h2>Top Albums</h2>
-                        <div class="action-row">
-                          <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'albums')}>See all ({albums.length})</button>
-                          <div class="shelf-arrows">
-                            <button class="shelf-btn" aria-label="Scroll left" onclick={() => scrollShelf('shelf-top-alb', -1)}>‹</button>
-                            <button class="shelf-btn" aria-label="Scroll right" onclick={() => scrollShelf('shelf-top-alb', 1)}>›</button>
-                          </div>
-                        </div>
+                        <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'albums')}>See all ({albums.length})</button>
                       </div>
-                      <div class="shelf-row" id="shelf-top-alb">
-                        {#each topAlbums as alb (alb.name)}
+                      <div class="music-grid">
+                        {#each homeTopAlbums as alb (alb.name)}
                           <button
-                            class="music-card shelf-card"
+                            class="music-card"
                             onclick={() =>
                               openLocalCollection(
                                 alb.name,
@@ -1972,10 +1939,10 @@
                         <h2>Your Playlists</h2>
                         <button class="link-btn music-txt" onclick={() => (musicBrowseAll = 'playlists')}>See all ({devicePlaylists.length})</button>
                       </div>
-                      <div class="shelf-row">
-                        {#each devicePlaylists.slice(0, 12) as pl (pl.id)}
+                      <div class="music-grid">
+                        {#each fitFullRows(devicePlaylists, cardCols, 2) as pl (pl.id)}
                           <button
-                            class="music-card shelf-card"
+                            class="music-card"
                             onclick={() =>
                               openLocalCollection(pl.name, `${pl.trackCount} songs`, pl.tracks || [], '', 'PLAYLIST', false)}
                           >
@@ -2633,27 +2600,6 @@
 
   .qp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 4px 14px; }
 
-  /* Responsive Edge-to-Edge Horizontal Shelves (Zero half-empty trailing rows!) */
-  .shelf-arrows { display: inline-flex; gap: 6px; }
-  .shelf-btn {
-    width: 32px; height: 32px; border-radius: 50%; background: var(--bg-input); border: 1px solid var(--border);
-    color: var(--text-muted); font-size: 18px; line-height: 1; display: inline-flex; align-items: center; justify-content: center;
-  }
-  .shelf-btn:hover { background: var(--bg-card-hover); color: var(--text); border-color: var(--border-strong); }
-  .shelf-row {
-    display: flex;
-    gap: 14px;
-    overflow-x: auto;
-    padding-bottom: 6px;
-    scroll-snap-type: x proximity;
-    scrollbar-width: none;
-  }
-  .shelf-row::-webkit-scrollbar { display: none; }
-  .shelf-card {
-    flex: 0 0 clamp(148px, 13.8vw, 178px);
-    scroll-snap-align: start;
-  }
-
   .sk-chip, .sk-row, .sk-card {
     background: linear-gradient(110deg, rgba(148, 163, 184, 0.08) 25%, rgba(148, 163, 184, 0.18) 50%, rgba(148, 163, 184, 0.08) 75%);
     background-size: 220% 100%; animation: skWave 1.3s ease-in-out infinite;
@@ -2664,10 +2610,10 @@
   .skeleton-rows { display: flex; flex-direction: column; gap: 8px; }
   @keyframes skWave { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 
-  /* Music Cards */
-  .music-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px; }
+  /* Music Cards (Exact 156px + 14px gap = 170px per col, matching cardCols math!) */
+  .music-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 14px; }
   .music-card {
-    padding: 11px; border-radius: var(--radius-md); background: var(--bg-card); border: 1px solid var(--border);
+    min-width: 0; width: 100%; padding: 11px; border-radius: var(--radius-md); background: var(--bg-card); border: 1px solid var(--border);
     box-shadow: var(--shadow-card); text-align: left; transition: background-color 0.15s ease, border-color 0.15s ease;
   }
   .music-card:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
