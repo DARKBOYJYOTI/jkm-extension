@@ -53,7 +53,12 @@ object ServerSecurityManager {
         data object InvalidPin : PairResult()
     }
 
-    fun pairWithPin(submittedPin: String, deviceName: String, clientIp: String): PairResult {
+    fun pairWithPin(
+        context: android.content.Context,
+        submittedCredential: String,
+        deviceName: String,
+        clientIp: String
+    ): PairResult {
         val now = System.currentTimeMillis()
         val ipKey = clientIp.ifBlank { "unknown" }
 
@@ -70,7 +75,13 @@ object ServerSecurityManager {
             }
         }
 
-        if (!constantTimeEquals(submittedPin.trim(), currentPin)) {
+        val valid = if (ServerConfig.hasCustomPassword(context)) {
+            ServerConfig.verifyCustomPassword(context, submittedCredential)
+        } else {
+            constantTimeEquals(submittedCredential.trim(), currentPin)
+        }
+
+        if (!valid) {
             synchronized(failedAttempts) {
                 val existing = failedAttempts[ipKey]
                 if (existing == null || now - existing.windowStartMs >= FAILURE_WINDOW_MS) {

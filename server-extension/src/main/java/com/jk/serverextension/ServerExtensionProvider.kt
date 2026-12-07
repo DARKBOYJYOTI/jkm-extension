@@ -70,6 +70,23 @@ class ServerExtensionProvider : ContentProvider() {
                 }
             }
 
+            "set_password" -> {
+                val rawPass = arg?.trim().orEmpty()
+                if (rawPass.isNotEmpty()) {
+                    ServerConfig.setCustomPassword(ctx, rawPass)
+                } else {
+                    ServerConfig.clearCustomPassword(ctx)
+                }
+                MediaServerForegroundService.refreshNotification(ctx)
+                buildStatusBundle(ctx)
+            }
+
+            "clear_password" -> {
+                ServerConfig.clearCustomPassword(ctx)
+                MediaServerForegroundService.refreshNotification(ctx)
+                buildStatusBundle(ctx)
+            }
+
             "revoke_device" -> {
                 val id = arg?.trim().orEmpty()
                 if (id.isNotEmpty()) {
@@ -115,8 +132,12 @@ class ServerExtensionProvider : ContentProvider() {
         putString("version", BuildConfig.VERSION_NAME)
         putBoolean("running", MediaServerForegroundService.isRunning)
         putString("url", MediaServerForegroundService.getUrl(ctx))
+        putString("local_url", MediaServerForegroundService.getLocalUrl(ctx))
         putInt("port", MediaServerForegroundService.getActivePort(ctx))
         putString("pin", ServerSecurityManager.getPin())
+        val hasPass = ServerConfig.hasCustomPassword(ctx)
+        putBoolean("has_password", hasPass)
+        putString("auth_mode", if (hasPass) "password" else "pin")
         putBoolean("music_enabled", ServerConfig.isMusicEnabled(ctx))
         putBoolean("video_enabled", ServerConfig.isVideoEnabled(ctx))
         putBoolean("has_permissions", MediaLibraryRepository.hasMediaPermissions(ctx))

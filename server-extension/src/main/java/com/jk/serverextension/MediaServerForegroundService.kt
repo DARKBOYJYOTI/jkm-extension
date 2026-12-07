@@ -23,12 +23,20 @@ class MediaServerForegroundService : Service() {
         @Volatile
         private var engineInstance: MediaServerEngine? = null
 
+        @Volatile
+        private var mdnsInstance: MdnsResponder? = null
+
         val isRunning: Boolean
             get() = engineInstance?.isRunning == true
 
         fun getUrl(context: Context): String {
             val port = engineInstance?.activePort ?: ServerConfig.getPort(context)
             return "http://${MediaServerEngine.getLocalIpAddress()}:$port"
+        }
+
+        fun getLocalUrl(context: Context): String {
+            val port = engineInstance?.activePort ?: ServerConfig.getPort(context)
+            return "http://${ServerConfig.MDNS_HOST}:$port"
         }
 
         fun getActivePort(context: Context): Int =
@@ -47,15 +55,26 @@ class MediaServerForegroundService : Service() {
 
         fun stopServer(context: Context) {
             try {
+                mdnsInstance?.stop()
+                mdnsInstance = null
+            } catch (_: Throwable) {
+            }
+            try {
                 engineInstance?.stop()
                 engineInstance = null
             } catch (_: Throwable) {
             }
-            val intent = Intent(context, MediaServerForegroundService::class.java).apply {
-                action = ACTION_STOP
+            try {
+                val nm = context.getSystemService(NotificationManager::class.java)
+                nm?.cancel(NOTIFICATION_ID)
+                nm?.cancelAll()
+            } catch (_: Throwable) {
             }
             try {
-                context.stopService(intent)
+                val stopIntent = Intent(context, MediaServerForegroundService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                context.stopService(stopIntent)
             } catch (_: Throwable) {
             }
         }
@@ -84,6 +103,8 @@ class MediaServerForegroundService : Service() {
                 if (isRunning) {
                     val nm = getSystemService(NotificationManager::class.java)
                     nm?.notify(NOTIFICATION_ID, buildNotification())
+                } else {
+                    stopEngineAndSelf()
                 }
                 return START_STICKY
             }
@@ -99,15 +120,21 @@ class MediaServerForegroundService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                val port = ServerConfig.getPort(applicationContext)
                 if (engineInstance == null || engineInstance?.isRunning != true) {
                     val engine = MediaServerEngine(applicationContext)
                     try {
-                        engine.start(ServerConfig.getPort(applicationContext))
+                        engine.start(port)
                         engineInstance = engine
                     } catch (_: Throwable) {
                         stopEngineAndSelf()
                         return START_NOT_STICKY
                     }
+                }
+                if (mdnsInstance == null) {
+                    val mdns = MdnsResponder(applicationContext)
+                    mdns.start(port)
+                    mdnsInstance = mdns
                 }
                 val nm = getSystemService(NotificationManager::class.java)
                 nm?.notify(NOTIFICATION_ID, buildNotification())
@@ -117,6 +144,11 @@ class MediaServerForegroundService : Service() {
     }
 
     private fun stopEngineAndSelf() {
+        try {
+            mdnsInstance?.stop()
+        } catch (_: Throwable) {
+        }
+        mdnsInstance = null
         try {
             engineInstance?.stop()
         } catch (_: Throwable) {
@@ -128,15 +160,26 @@ class MediaServerForegroundService : Service() {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.cancel(NOTIFICATION_ID)
+            nm?.cancelAll()
+        } catch (_: Throwable) {
+        }
         stopSelf()
     }
 
     override fun onDestroy() {
+        try { mdnsInstance?.stop() } catch (_: Throwable) {}
+        mdnsInstance = null
+        try { engineInstance?.stop() } catch (_: Throwable) {}
+        engineInstance = null
         try {
-            engineInstance?.stop()
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.cancel(NOTIFICATION_ID)
+            nm?.cancelAll()
         } catch (_: Throwable) {
         }
-        engineInstance = null
         super.onDestroy()
     }
 
@@ -148,7 +191,7 @@ class MediaServerForegroundService : Service() {
                 "JK Media Server",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Shows the active LAN URL and Pairing PIN while JK Media Server is running."
+                description = "Active while JK Media Server is streaming on local Wi-Fi."
                 setShowBadge(false)
             }
             nm.createNotificationChannel(channel)
@@ -156,8 +199,11 @@ class MediaServerForegroundService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        val url = getUrl(applicationContext)
-        val pin = ServerSecurityManager.getPin()
+        val localUrl = getLocalUrl(applicationContext)
+        val ipUrl = getUrl(applicationContext)
+        val hasPass = ServerConfig.hasCustomPassword(applicationContext)
+        val authLabel = if (hasPass) "Password protected" else "PIN: ${ServerSecurityManager.getPin()}"
+
         val stopIntent = Intent(this, MediaServerForegroundService::class.java).apply {
             action = ACTION_STOP
         }
@@ -177,8 +223,12 @@ class MediaServerForegroundService : Service() {
 
         return builder
             .setSmallIcon(R.drawable.ic_extension_foreground)
-            .setContentTitle("JK Media Server Running")
-            .setContentText("$url  •  PIN: $pin")
+            .setContentTitle("JK Media Server Active")
+            .setContentText("$localUrl  •  $authLabel")
+            .setStyle(
+                Notification.BigTextStyle()
+                    .bigText("$localUrl\n$ipUrl  •  $authLabel")
+            )
             .setOngoing(true)
             .addAction(
                 Notification.Action.Builder(

@@ -105,11 +105,14 @@ class MediaServerEngine(private val context: Context) {
                 // --- Public Health Endpoint ---
                 get("/api/v1/health") {
                     applySecurityHeaders(call)
+                    val hasPass = ServerConfig.hasCustomPassword(context)
                     val json = JSONObject().apply {
                         put("ok", true)
                         put("name", "JK Media Server")
                         put("version", BuildConfig.VERSION_NAME)
                         put("apiVersion", 1)
+                        put("authMode", if (hasPass) "password" else "pin")
+                        put("localUrl", "http://${ServerConfig.MDNS_HOST}:$activePort")
                         put("musicEnabled", ServerConfig.isMusicEnabled(context))
                         put("videoEnabled", ServerConfig.isVideoEnabled(context))
                         put("hasPermissions", MediaLibraryRepository.hasMediaPermissions(context))
@@ -117,16 +120,17 @@ class MediaServerEngine(private val context: Context) {
                     call.respondJson(json)
                 }
 
-                // --- Pairing Authentication (6-Digit PIN -> Bearer Token + HttpOnly Cookie) ---
+                // --- Pairing Authentication (Password or 6-Digit PIN -> Bearer Token + HttpOnly Cookie) ---
                 post("/api/v1/auth/pair") {
                     applySecurityHeaders(call)
                     val bodyText = try { call.receiveText() } catch (_: Throwable) { "{}" }
                     val req = try { JSONObject(bodyText) } catch (_: Throwable) { JSONObject() }
-                    val pin = req.optString("pin", "").trim()
+                    val credential = req.optString("password", "").trim()
+                        .ifBlank { req.optString("pin", "").trim() }
                     val deviceName = req.optString("deviceName", "Web Browser").trim()
                     val clientIp = call.request.origin.remoteAddress
 
-                    when (val res = ServerSecurityManager.pairWithPin(pin, deviceName, clientIp)) {
+                    when (val res = ServerSecurityManager.pairWithPin(context, credential, deviceName, clientIp)) {
                         is ServerSecurityManager.PairResult.RateLimited -> {
                             call.response.header(HttpHeaders.RetryAfter, res.retryAfterSeconds.toString())
                             call.respondJson(
@@ -139,10 +143,11 @@ class MediaServerEngine(private val context: Context) {
                             )
                         }
                         is ServerSecurityManager.PairResult.InvalidPin -> {
+                            val label = if (ServerConfig.hasCustomPassword(context)) "password" else "pairing PIN"
                             call.respondJson(
                                 JSONObject().apply {
                                     put("ok", false)
-                                    put("error", "Invalid pairing PIN.")
+                                    put("error", "Invalid $label.")
                                 },
                                 HttpStatusCode.Unauthorized
                             )
