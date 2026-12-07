@@ -7,12 +7,14 @@
     queue = [],
     currentIndex = -1,
     isPlaying = false,
+    isLoading = false,
     currentTime = 0,
     duration = 0,
     shuffle = false,
     repeatMode = 'off',
     liked = false,
     radioLoading = false,
+    closing = false,
     artUrlResolver,
     onClose,
     onTogglePlay,
@@ -30,18 +32,20 @@
   const seekPct = $derived(
     duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0
   );
-  const safeDur = $derived(Number.isFinite(duration) && duration > 0 ? duration : (track?.durationMs || 0) / 1000);
+  const safeDur = $derived(
+    Number.isFinite(duration) && duration > 0 ? duration : (track?.durationMs || 0) / 1000
+  );
 </script>
 
-<div class="ytm-np view-animate">
+<div class="ytm-np" class:closing>
   {#if track?.artUrl}
     <div class="ytm-np-bg" style="background-image: url('{artUrlResolver(track.artUrl)}')"></div>
   {/if}
 
-  <!-- Top bar for mobile collapse -->
-  <div class="ytm-np-mobile-top">
-    <button class="np-chev" onclick={onClose} aria-label="Minimize player">
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2">
+  <!-- Top Bar (Desktop + Mobile): Left-top minimize chevron -->
+  <div class="ytm-np-top">
+    <button class="np-chev" onclick={onClose} aria-label="Minimize player" title="Minimize player">
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.4">
         <path d="M6 9l6 6 6-6" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
     </button>
@@ -58,9 +62,9 @@
     </button>
   </div>
 
-  <!-- Main Responsive Split Layout (YouTube Music Desktop + Mobile) -->
+  <!-- Main Responsive Split Layout (YouTube Music Desktop + Tablet + Mobile) -->
   <div class="ytm-np-grid">
-    <!-- Left / Main Artwork & Mobile Controls -->
+    <!-- Left / Main Large Artwork & Mobile Controls -->
     <div class="ytm-np-left">
       <div class="ytm-np-art">
         <MediaImage src={artUrlResolver(track?.artUrl)} alt={track?.title || ''} fallback="♪" />
@@ -92,7 +96,18 @@
           <button class="np-t-btn" class:lit={shuffle} onclick={onToggleShuffle} aria-label="Shuffle">⇄</button>
           <button class="np-t-btn lg" onclick={onPrev} aria-label="Previous">⏮</button>
           <button class="np-play-big" onclick={onTogglePlay} aria-label="Play or pause">
-            {isPlaying ? '❚❚' : '▶'}
+            {#if isLoading}
+              <span class="np-spin"></span>
+            {:else if isPlaying}
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                <rect x="6" y="4" width="4.5" height="16" rx="1.5" />
+                <rect x="13.5" y="4" width="4.5" height="16" rx="1.5" />
+              </svg>
+            {:else}
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                <path d="M7 4.5v15l13-7.5z" />
+              </svg>
+            {/if}
           </button>
           <button class="np-t-btn lg" onclick={onNext} aria-label="Next">⏭</button>
           <button class="np-t-btn" class:lit={repeatMode !== 'off'} onclick={onCycleRepeat} aria-label="Repeat">
@@ -106,7 +121,7 @@
       </div>
     </div>
 
-    <!-- Right Panel: UP NEXT Queue (Always visible on Desktop, toggleable on Mobile) -->
+    <!-- Right Panel: UP NEXT Queue -->
     <aside class="ytm-np-right" class:mobile-open={mobileQueueOpen}>
       <div class="upnext-header">
         <div class="upnext-tab active">UP NEXT</div>
@@ -152,44 +167,68 @@
 <style>
   .ytm-np {
     position: fixed;
-    left: 0;
+    left: var(--sidebar-w, 236px);
     right: 0;
     top: 0;
-    bottom: 76px;
+    bottom: 82px;
     z-index: 45;
     background: #07080c;
     color: #fff;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    animation: npSlideUp 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
   }
+  .ytm-np.closing {
+    animation: npSlideDown 0.22s cubic-bezier(0.4, 0, 1, 1) forwards;
+    pointer-events: none;
+  }
+  @keyframes npSlideUp {
+    from { opacity: 0; transform: translateY(36px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes npSlideDown {
+    from { opacity: 1; transform: translateY(0) scale(1); }
+    to { opacity: 0; transform: translateY(36px) scale(0.985); }
+  }
+  :global([data-animations='off']) .ytm-np {
+    animation: none !important;
+  }
+
   .ytm-np-bg {
     position: absolute;
     inset: -12%;
     background-size: cover;
     background-position: center;
     filter: blur(95px) saturate(1.45);
-    opacity: 0.24;
+    opacity: 0.26;
     pointer-events: none;
   }
-  .ytm-np-mobile-top {
+  .ytm-np-top {
     position: relative;
-    z-index: 2;
-    display: none;
+    z-index: 3;
+    display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 14px 18px 6px;
+    padding: 14px 22px 4px;
+    flex-shrink: 0;
   }
   .np-chev,
   .np-like-btn {
-    width: 40px;
-    height: 40px;
+    width: 42px;
+    height: 42px;
     border-radius: 50%;
     color: #fff;
+    background: rgba(255, 255, 255, 0.08);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 20px;
+    font-size: 21px;
+    transition: background-color 0.14s ease;
+  }
+  .np-chev:hover,
+  .np-like-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
   }
   .np-like-btn.liked { color: #f43f5e; }
   .np-source-lbl { font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, 0.72); }
@@ -199,35 +238,39 @@
     z-index: 2;
     flex: 1;
     display: grid;
-    grid-template-columns: minmax(0, 1.25fr) minmax(320px, 440px);
+    grid-template-columns: minmax(0, 1.35fr) minmax(300px, 420px);
     gap: 36px;
-    padding: 36px 56px 24px;
+    padding: 12px 44px 24px;
     min-height: 0;
+    align-items: center;
   }
   .ytm-np-left {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
+    height: 100%;
     min-height: 0;
   }
+  /* Large YouTube Music-style artwork */
   .ytm-np-art {
-    width: min(460px, 56vh, 100%);
+    width: min(540px, 64vh, 100%);
     aspect-ratio: 1;
-    border-radius: 16px;
+    border-radius: 14px;
     overflow: hidden;
-    box-shadow: 0 28px 90px rgba(0, 0, 0, 0.65);
+    box-shadow: 0 28px 90px rgba(0, 0, 0, 0.72);
   }
   .ytm-np-mobile-controls {
     display: none;
     width: 100%;
     max-width: 400px;
-    margin-top: 22px;
+    margin-top: 20px;
   }
 
   .ytm-np-right {
     display: flex;
     flex-direction: column;
+    height: 100%;
     min-height: 0;
     border-left: 1px solid rgba(255, 255, 255, 0.08);
     padding-left: 24px;
@@ -281,8 +324,8 @@
   .upnext-row:hover { background: rgba(255, 255, 255, 0.07); }
   .upnext-row.active { background: rgba(255, 255, 255, 0.12); }
   .un-thumb {
-    width: 42px;
-    height: 42px;
+    width: 44px;
+    height: 44px;
     border-radius: 7px;
     overflow: hidden;
     flex-shrink: 0;
@@ -307,25 +350,44 @@
   }
   .un-dur { font-size: 12px; color: #64748b; }
 
+  .np-spin {
+    width: 24px;
+    height: 24px;
+    border: 3px solid rgba(7, 8, 12, 0.25);
+    border-top-color: #07080c;
+    border-radius: 50%;
+    animation: spin 0.75s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  @media (max-width: 1024px) {
+    .ytm-np { left: var(--sidebar-w, 200px); }
+    .ytm-np-grid {
+      grid-template-columns: minmax(0, 1.15fr) minmax(260px, 340px);
+      padding: 12px 24px 20px;
+      gap: 22px;
+    }
+    .ytm-np-art { width: min(400px, 54vh, 100%); }
+  }
+
   @media (max-width: 860px) {
-    .ytm-np { bottom: 0; z-index: 70; }
-    .ytm-np-mobile-top { display: flex; }
+    .ytm-np { left: 0; bottom: 0; z-index: 70; }
     .ytm-np-grid {
       grid-template-columns: 1fr;
-      padding: 12px 22px 20px;
+      padding: 10px 22px 24px;
       gap: 0;
       overflow-y: auto;
+      align-items: flex-start;
     }
-    .ytm-np-art {
-      width: min(320px, 76vw);
-    }
+    .ytm-np-left { height: auto; }
+    .ytm-np-art { width: min(340px, 80vw); }
     .ytm-np-mobile-controls {
       display: flex;
       flex-direction: column;
     }
     .np-m-title { font-size: 20px; font-weight: 700; }
     .np-m-artist { font-size: 14px; color: #cbd5e1; margin-top: 4px; }
-    .np-m-seek { margin-top: 20px; }
+    .np-m-seek { margin-top: 18px; }
     .np-m-seek input { width: 100%; }
     .np-m-times {
       display: flex;
@@ -338,25 +400,23 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-top: 20px;
+      margin-top: 18px;
     }
-    .np-t-btn { font-size: 18px; color: #cbd5e1; padding: 8px; }
-    .np-t-btn.lg { font-size: 24px; color: #fff; }
+    .np-t-btn { font-size: 20px; color: #cbd5e1; padding: 8px; }
+    .np-t-btn.lg { font-size: 26px; color: #fff; }
     .np-t-btn.lit { color: #f43f5e; }
     .np-play-big {
-      width: 64px;
-      height: 64px;
+      width: 66px;
+      height: 66px;
       border-radius: 50%;
       background: #fff;
       color: #07080c;
-      font-size: 22px;
-      font-weight: 700;
       display: inline-flex;
       align-items: center;
       justify-content: center;
     }
     .np-upnext-toggle {
-      margin-top: 22px;
+      margin-top: 20px;
       padding: 10px 14px;
       border-radius: 12px;
       background: rgba(255, 255, 255, 0.08);
@@ -370,6 +430,7 @@
       border-left: none;
       padding-left: 0;
       margin-top: 16px;
+      height: auto;
       max-height: 45vh;
     }
     .ytm-np-right.mobile-open { display: flex; }

@@ -12,13 +12,19 @@ object ServerConfig {
     private const val KEY_PASS_SALT = "password_salt"
     private const val KEY_PASS_HASH = "password_hash"
 
-    const val DEFAULT_PORT = 8096
-    const val MDNS_HOST = "jkmedia.local"
+    const val DEFAULT_PORT = 8080
+    private const val LEGACY_DEFAULT_PORT = 8096
+    const val MDNS_HOST = "jkm.local"
 
-    fun getPort(context: Context): Int =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getInt(KEY_PORT, DEFAULT_PORT)
-            .coerceIn(1024, 65535)
+    fun getPort(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val stored = prefs.getInt(KEY_PORT, DEFAULT_PORT)
+        if (stored == LEGACY_DEFAULT_PORT) {
+            prefs.edit().putInt(KEY_PORT, DEFAULT_PORT).apply()
+            return DEFAULT_PORT
+        }
+        return stored.coerceIn(1024, 65535)
+    }
 
     fun setPort(context: Context, port: Int) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -56,10 +62,7 @@ object ServerConfig {
 
     fun setCustomPassword(context: Context, rawPassword: String) {
         val trimmed = rawPassword.trim()
-        if (trimmed.isEmpty()) {
-            clearCustomPassword(context)
-            return
-        }
+        if (trimmed.length < 4) return
         val saltBytes = ByteArray(16)
         SecureRandom().nextBytes(saltBytes)
         val saltHex = saltBytes.joinToString("") { "%02x".format(it) }
@@ -68,14 +71,6 @@ object ServerConfig {
             .edit()
             .putString(KEY_PASS_SALT, saltHex)
             .putString(KEY_PASS_HASH, hashHex)
-            .apply()
-    }
-
-    fun clearCustomPassword(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove(KEY_PASS_SALT)
-            .remove(KEY_PASS_HASH)
             .apply()
     }
 

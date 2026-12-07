@@ -1,5 +1,6 @@
 package com.jk.serverextension
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,8 +9,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 
 class MediaServerForegroundService : Service() {
 
@@ -25,6 +28,12 @@ class MediaServerForegroundService : Service() {
 
         @Volatile
         private var mdnsInstance: MdnsResponder? = null
+
+        @Volatile
+        private var wakeLock: PowerManager.WakeLock? = null
+
+        @Volatile
+        private var wifiLock: WifiManager.WifiLock? = null
 
         val isRunning: Boolean
             get() = engineInstance?.isRunning == true
@@ -42,6 +51,16 @@ class MediaServerForegroundService : Service() {
         fun getActivePort(context: Context): Int =
             engineInstance?.activePort ?: ServerConfig.getPort(context)
 
+        fun isBatteryOptimizationIgnored(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+            return try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
         fun startServer(context: Context) {
             val intent = Intent(context, MediaServerForegroundService::class.java).apply {
                 action = ACTION_START
@@ -54,6 +73,7 @@ class MediaServerForegroundService : Service() {
         }
 
         fun stopServer(context: Context) {
+            releaseLocks()
             try {
                 mdnsInstance?.stop()
                 mdnsInstance = null
@@ -89,6 +109,60 @@ class MediaServerForegroundService : Service() {
             } catch (_: Throwable) {
             }
         }
+
+        @SuppressLint("WakelockTimeout")
+        private fun acquireLocks(context: Context) {
+            try {
+                if (wakeLock == null) {
+                    val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    wakeLock = pm?.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "JKMediaServer::BackgroundWakeLock"
+                    )?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wakeLock?.isHeld != true) {
+                    wakeLock?.acquire()
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                if (wifiLock == null) {
+                    val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm?.createWifiLock(mode, "JKMediaServer::WifiLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiLock?.isHeld != true) {
+                    wifiLock?.acquire()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        private fun releaseLocks() {
+            try {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock?.release()
+                }
+            } catch (_: Throwable) {
+            }
+            wakeLock = null
+            try {
+                if (wifiLock?.isHeld == true) {
+                    wifiLock?.release()
+                }
+            } catch (_: Throwable) {
+            }
+            wifiLock = null
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -120,6 +194,7 @@ class MediaServerForegroundService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                acquireLocks(applicationContext)
                 val port = ServerConfig.getPort(applicationContext)
                 if (engineInstance == null || engineInstance?.isRunning != true) {
                     val engine = MediaServerEngine(applicationContext)
@@ -132,7 +207,7 @@ class MediaServerForegroundService : Service() {
                     }
                 }
                 if (mdnsInstance == null) {
-                    val mdns = MdnsResponder(applicationContext)
+                    val mdns = MdnsResponder(applicationContext, hostLabel = "jkm")
                     mdns.start(port)
                     mdnsInstance = mdns
                 }
@@ -144,6 +219,7 @@ class MediaServerForegroundService : Service() {
     }
 
     private fun stopEngineAndSelf() {
+        releaseLocks()
         try {
             mdnsInstance?.stop()
         } catch (_: Throwable) {
@@ -170,6 +246,7 @@ class MediaServerForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        releaseLocks()
         try { mdnsInstance?.stop() } catch (_: Throwable) {}
         mdnsInstance = null
         try { engineInstance?.stop() } catch (_: Throwable) {}
@@ -201,8 +278,6 @@ class MediaServerForegroundService : Service() {
     private fun buildNotification(): Notification {
         val localUrl = getLocalUrl(applicationContext)
         val ipUrl = getUrl(applicationContext)
-        val hasPass = ServerConfig.hasCustomPassword(applicationContext)
-        val authLabel = if (hasPass) "Password protected" else "PIN: ${ServerSecurityManager.getPin()}"
 
         val stopIntent = Intent(this, MediaServerForegroundService::class.java).apply {
             action = ACTION_STOP
@@ -224,10 +299,10 @@ class MediaServerForegroundService : Service() {
         return builder
             .setSmallIcon(R.drawable.ic_extension_foreground)
             .setContentTitle("JK Media Server Active")
-            .setContentText("$localUrl  •  $authLabel")
+            .setContentText("$localUrl  •  Password protected")
             .setStyle(
                 Notification.BigTextStyle()
-                    .bigText("$localUrl\n$ipUrl  •  $authLabel")
+                    .bigText("$localUrl\n$ipUrl  •  Password protected")
             )
             .setOngoing(true)
             .addAction(

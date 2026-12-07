@@ -18,7 +18,7 @@ import java.io.File
 /**
  * MediaStore-backed library repository for JK Media Server.
  * Exposes ONLY numeric MediaStore IDs to clients (never raw filesystem paths)
- * to eliminate path-traversal attacks while keeping streaming & thumbnails instant.
+ * and automatically respects JK Media Player's blacklisted folders & files.
  */
 class MediaLibraryRepository(private val context: Context) {
 
@@ -33,7 +33,8 @@ class MediaLibraryRepository(private val context: Context) {
         val mimeType: String,
         val folder: String,
         val dateAdded: Long,
-        val contentUri: Uri
+        val contentUri: Uri,
+        val dataPath: String
     )
 
     data class VideoEntry(
@@ -79,8 +80,9 @@ class MediaLibraryRepository(private val context: Context) {
         if (!force && lastScanMs > 0L && now - lastScanMs < CACHE_TTL_MS) return
         synchronized(this) {
             if (!force && lastScanMs > 0L && System.currentTimeMillis() - lastScanMs < CACHE_TTL_MS) return
-            val tracks = scanAudio()
-            val videos = scanVideos()
+            val sync = PlayerSyncBridge.getSyncState(context, forceRefresh = force)
+            val tracks = scanAudio(sync)
+            val videos = scanVideos(sync)
             cachedTracks = tracks
             cachedVideos = videos
             tracksById = tracks.associateBy { it.id }
@@ -109,7 +111,7 @@ class MediaLibraryRepository(private val context: Context) {
         return videosById[id]
     }
 
-    private fun scanAudio(): List<TrackEntry> {
+    private fun scanAudio(sync: PlayerSyncBridge.PlayerSyncState): List<TrackEntry> {
         val hasAudio = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
         } else {
@@ -117,6 +119,7 @@ class MediaLibraryRepository(private val context: Context) {
         }
         if (!hasAudio) return emptyList()
 
+        val minDurationMs = if (sync.available && sync.filterShortAudio) 30_000L else 5_000L
         val result = ArrayList<TrackEntry>(256)
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
@@ -130,7 +133,7 @@ class MediaLibraryRepository(private val context: Context) {
             MediaStore.Audio.Media.DATE_ADDED,
             MediaStore.Audio.Media.DATA
         )
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0 AND ${MediaStore.Audio.Media.DURATION} >= 5000"
+        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0 AND ${MediaStore.Audio.Media.DURATION} >= $minDurationMs"
         val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
         try {
             context.contentResolver.query(
@@ -152,6 +155,15 @@ class MediaLibraryRepository(private val context: Context) {
                 val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
 
                 while (cursor.moveToNext()) {
+                    val path = cursor.getString(dataCol).orEmpty()
+                    if (PlayerSyncBridge.isPathBlacklisted(
+                            path,
+                            sync.musicBlacklistedFolders,
+                            sync.musicBlacklistedFiles
+                        )
+                    ) {
+                        continue
+                    }
                     val id = cursor.getLong(idCol)
                     val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: "Unknown Track"
                     val rawArtist = cursor.getString(artistCol).orEmpty()
@@ -163,7 +175,6 @@ class MediaLibraryRepository(private val context: Context) {
                     val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
                     val mime = cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } ?: "audio/mpeg"
                     val dateAdded = cursor.getLong(dateCol)
-                    val path = cursor.getString(dataCol).orEmpty()
                     val folder = File(path).parentFile?.name?.takeIf { it.isNotBlank() } ?: "Music"
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
 
@@ -179,7 +190,8 @@ class MediaLibraryRepository(private val context: Context) {
                             mimeType = mime,
                             folder = folder,
                             dateAdded = dateAdded,
-                            contentUri = uri
+                            contentUri = uri,
+                            dataPath = path
                         )
                     )
                 }
@@ -189,7 +201,7 @@ class MediaLibraryRepository(private val context: Context) {
         return result
     }
 
-    private fun scanVideos(): List<VideoEntry> {
+    private fun scanVideos(sync: PlayerSyncBridge.PlayerSyncState): List<VideoEntry> {
         val hasVideo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
         } else {
@@ -231,6 +243,15 @@ class MediaLibraryRepository(private val context: Context) {
                 val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
 
                 while (cursor.moveToNext()) {
+                    val path = cursor.getString(dataCol).orEmpty()
+                    if (PlayerSyncBridge.isPathBlacklisted(
+                            path,
+                            sync.videoBlacklistedFolders,
+                            sync.videoBlacklistedFiles
+                        )
+                    ) {
+                        continue
+                    }
                     val id = cursor.getLong(idCol)
                     val displayName = cursor.getString(displayCol).orEmpty()
                     val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() }
@@ -241,10 +262,9 @@ class MediaLibraryRepository(private val context: Context) {
                     val height = cursor.getInt(heightCol).coerceAtLeast(0)
                     val mime = cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } ?: "video/mp4"
                     val dateAdded = cursor.getLong(dateCol)
-                    val path = cursor.getString(dataCol).orEmpty()
                     val folder = File(path).parentFile?.name?.takeIf { it.isNotBlank() } ?: "Videos"
                     val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
-                    val hasSub = findSiblingSubtitleFile(path) != null
+                    val hasSub = VideoTrackExtractor.findSiblingSubtitleFiles(path).isNotEmpty()
 
                     result.add(
                         VideoEntry(
@@ -315,9 +335,22 @@ class MediaLibraryRepository(private val context: Context) {
         }
     }
 
-    fun getVideoSubtitleWebVtt(videoId: Long): String? {
+    fun getVideoSubtitleWebVtt(
+        videoId: Long,
+        extIndex: Int? = null,
+        embeddedTrackIndex: Int? = null
+    ): String? {
         val video = findVideo(videoId) ?: return null
-        val subFile = findSiblingSubtitleFile(video.dataPath) ?: return null
+        if (embeddedTrackIndex != null) {
+            return VideoTrackExtractor.extractEmbeddedSubtitleWebVtt(
+                context,
+                videoId,
+                video.contentUri,
+                embeddedTrackIndex
+            )
+        }
+        val siblings = VideoTrackExtractor.findSiblingSubtitleFiles(video.dataPath)
+        val subFile = siblings.getOrNull(extIndex ?: 0) ?: return null
         return try {
             val raw = subFile.readText(Charsets.UTF_8)
             if (subFile.extension.equals("vtt", ignoreCase = true)) {
@@ -328,19 +361,6 @@ class MediaLibraryRepository(private val context: Context) {
         } catch (_: Throwable) {
             null
         }
-    }
-
-    private fun findSiblingSubtitleFile(videoPath: String): File? {
-        if (videoPath.isBlank()) return null
-        val videoFile = File(videoPath)
-        val parent = videoFile.parentFile ?: return null
-        val base = videoFile.nameWithoutExtension
-        val candidates = listOf("$base.vtt", "$base.srt", "$base.en.vtt", "$base.en.srt")
-        for (name in candidates) {
-            val f = File(parent, name)
-            if (f.exists() && f.isFile && f.canRead()) return f
-        }
-        return null
     }
 
     private fun convertSrtToWebVtt(srt: String): String {

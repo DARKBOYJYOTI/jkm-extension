@@ -20,7 +20,7 @@ import java.net.NetworkInterface
  */
 class MdnsResponder(
     private val context: Context,
-    private val hostLabel: String = "jkmedia"
+    private val hostLabel: String = "jkm"
 ) {
     companion object {
         private const val MDNS_GROUP = "224.0.0.251"

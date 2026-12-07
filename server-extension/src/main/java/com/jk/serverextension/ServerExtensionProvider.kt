@@ -33,7 +33,11 @@ class ServerExtensionProvider : ContentProvider() {
                         if (p in 1024..65535) ServerConfig.setPort(ctx, p)
                     }
                 }
-                if (!MediaLibraryRepository.hasMediaPermissions(ctx)) {
+                if (!ServerConfig.hasCustomPassword(ctx)) {
+                    buildStatusBundle(ctx).apply {
+                        putBoolean("needs_password", true)
+                    }
+                } else if (!MediaLibraryRepository.hasMediaPermissions(ctx)) {
                     buildStatusBundle(ctx).apply {
                         putBoolean("needs_permission", true)
                     }
@@ -44,10 +48,6 @@ class ServerExtensionProvider : ContentProvider() {
                             putBoolean("running", true)
                         }
                     } catch (_: Throwable) {
-                        // Android 12+ throws ForegroundServiceStartNotAllowedException when
-                        // startForegroundService() is called from a ContentProvider without a
-                        // foreground Activity. Delegate cleanly to ServerPermissionActivity
-                        // which runs in foreground, starts the FGS, and finishes immediately.
                         buildStatusBundle(ctx).apply {
                             putBoolean("needs_permission", true)
                         }
@@ -62,27 +62,11 @@ class ServerExtensionProvider : ContentProvider() {
                 }
             }
 
-            "regenerate_pin" -> {
-                val newPin = ServerSecurityManager.regeneratePin()
-                MediaServerForegroundService.refreshNotification(ctx)
-                buildStatusBundle(ctx).apply {
-                    putString("pin", newPin)
-                }
-            }
-
             "set_password" -> {
                 val rawPass = arg?.trim().orEmpty()
-                if (rawPass.isNotEmpty()) {
+                if (rawPass.length >= 4) {
                     ServerConfig.setCustomPassword(ctx, rawPass)
-                } else {
-                    ServerConfig.clearCustomPassword(ctx)
                 }
-                MediaServerForegroundService.refreshNotification(ctx)
-                buildStatusBundle(ctx)
-            }
-
-            "clear_password" -> {
-                ServerConfig.clearCustomPassword(ctx)
                 MediaServerForegroundService.refreshNotification(ctx)
                 buildStatusBundle(ctx)
             }
@@ -134,13 +118,11 @@ class ServerExtensionProvider : ContentProvider() {
         putString("url", MediaServerForegroundService.getUrl(ctx))
         putString("local_url", MediaServerForegroundService.getLocalUrl(ctx))
         putInt("port", MediaServerForegroundService.getActivePort(ctx))
-        putString("pin", ServerSecurityManager.getPin())
-        val hasPass = ServerConfig.hasCustomPassword(ctx)
-        putBoolean("has_password", hasPass)
-        putString("auth_mode", if (hasPass) "password" else "pin")
+        putBoolean("has_password", ServerConfig.hasCustomPassword(ctx))
         putBoolean("music_enabled", ServerConfig.isMusicEnabled(ctx))
         putBoolean("video_enabled", ServerConfig.isVideoEnabled(ctx))
         putBoolean("has_permissions", MediaLibraryRepository.hasMediaPermissions(ctx))
+        putBoolean("battery_opt_ignored", MediaServerForegroundService.isBatteryOptimizationIgnored(ctx))
         putString("devices_json", ServerSecurityManager.devicesToJson())
     }
 

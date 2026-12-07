@@ -1,5 +1,6 @@
 package com.jk.serverextension
 
+import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
@@ -7,8 +8,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Security & session manager for JK Media Server:
- * - Cryptographically random 6-digit Pairing PIN (rotatable on demand).
- * - Per-IP brute-force rate limiter (5 failed PIN attempts / 60s window).
+ * - Salted SHA-256 custom Server Password authentication.
+ * - Per-IP brute-force rate limiter (5 failed attempts / 60s window).
  * - 256-bit random Bearer / HttpOnly-cookie session tokens per paired client.
  * - Instant per-device or global session revocation.
  */
@@ -33,29 +34,18 @@ object ServerSecurityManager {
     private val sessionsById = ConcurrentHashMap<String, PairedDevice>()
     private val failedAttempts = ConcurrentHashMap<String, FailureBucket>()
 
-    @Volatile
-    private var currentPin: String = generatePin()
-
     private const val MAX_FAILURES_PER_WINDOW = 5
     private const val FAILURE_WINDOW_MS = 60_000L
-
-    fun getPin(): String = currentPin
-
-    fun regeneratePin(): String {
-        val next = generatePin()
-        currentPin = next
-        return next
-    }
 
     sealed class PairResult {
         data class Success(val device: PairedDevice) : PairResult()
         data class RateLimited(val retryAfterSeconds: Long) : PairResult()
-        data object InvalidPin : PairResult()
+        data object InvalidPassword : PairResult()
     }
 
-    fun pairWithPin(
-        context: android.content.Context,
-        submittedCredential: String,
+    fun pairWithPassword(
+        context: Context,
+        submittedPassword: String,
         deviceName: String,
         clientIp: String
     ): PairResult {
@@ -75,11 +65,8 @@ object ServerSecurityManager {
             }
         }
 
-        val valid = if (ServerConfig.hasCustomPassword(context)) {
-            ServerConfig.verifyCustomPassword(context, submittedCredential)
-        } else {
-            constantTimeEquals(submittedCredential.trim(), currentPin)
-        }
+        val valid = ServerConfig.hasCustomPassword(context) &&
+            ServerConfig.verifyCustomPassword(context, submittedPassword)
 
         if (!valid) {
             synchronized(failedAttempts) {
@@ -90,7 +77,7 @@ object ServerSecurityManager {
                     existing.count++
                 }
             }
-            return PairResult.InvalidPin
+            return PairResult.InvalidPassword
         }
 
         failedAttempts.remove(ipKey)
@@ -155,11 +142,6 @@ object ServerSecurityManager {
         return arr.toString()
     }
 
-    private fun generatePin(): String {
-        val n = 100_000 + random.nextInt(900_000)
-        return n.toString()
-    }
-
     private fun generateRandomHex(byteCount: Int): String {
         val bytes = ByteArray(byteCount)
         random.nextBytes(bytes)
@@ -168,14 +150,5 @@ object ServerSecurityManager {
             sb.append(String.format("%02x", b))
         }
         return sb.toString()
-    }
-
-    private fun constantTimeEquals(a: String, b: String): Boolean {
-        if (a.length != b.length) return false
-        var diff = 0
-        for (i in a.indices) {
-            diff = diff or (a[i].code xor b[i].code)
-        }
-        return diff == 0
     }
 }

@@ -105,13 +105,12 @@ class MediaServerEngine(private val context: Context) {
                 // --- Public Health Endpoint ---
                 get("/api/v1/health") {
                     applySecurityHeaders(call)
-                    val hasPass = ServerConfig.hasCustomPassword(context)
                     val json = JSONObject().apply {
                         put("ok", true)
                         put("name", "JK Media Server")
                         put("version", BuildConfig.VERSION_NAME)
                         put("apiVersion", 1)
-                        put("authMode", if (hasPass) "password" else "pin")
+                        put("authMode", "password")
                         put("localUrl", "http://${ServerConfig.MDNS_HOST}:$activePort")
                         put("musicEnabled", ServerConfig.isMusicEnabled(context))
                         put("videoEnabled", ServerConfig.isVideoEnabled(context))
@@ -120,17 +119,16 @@ class MediaServerEngine(private val context: Context) {
                     call.respondJson(json)
                 }
 
-                // --- Pairing Authentication (Password or 6-Digit PIN -> Bearer Token + HttpOnly Cookie) ---
+                // --- Password Authentication (Bearer Token + HttpOnly Cookie) ---
                 post("/api/v1/auth/pair") {
                     applySecurityHeaders(call)
                     val bodyText = try { call.receiveText() } catch (_: Throwable) { "{}" }
                     val req = try { JSONObject(bodyText) } catch (_: Throwable) { JSONObject() }
-                    val credential = req.optString("password", "").trim()
-                        .ifBlank { req.optString("pin", "").trim() }
+                    val password = req.optString("password", "").trim()
                     val deviceName = req.optString("deviceName", "Web Browser").trim()
                     val clientIp = call.request.origin.remoteAddress
 
-                    when (val res = ServerSecurityManager.pairWithPin(context, credential, deviceName, clientIp)) {
+                    when (val res = ServerSecurityManager.pairWithPassword(context, password, deviceName, clientIp)) {
                         is ServerSecurityManager.PairResult.RateLimited -> {
                             call.response.header(HttpHeaders.RetryAfter, res.retryAfterSeconds.toString())
                             call.respondJson(
@@ -142,12 +140,11 @@ class MediaServerEngine(private val context: Context) {
                                 HttpStatusCode.TooManyRequests
                             )
                         }
-                        is ServerSecurityManager.PairResult.InvalidPin -> {
-                            val label = if (ServerConfig.hasCustomPassword(context)) "password" else "pairing PIN"
+                        is ServerSecurityManager.PairResult.InvalidPassword -> {
                             call.respondJson(
                                 JSONObject().apply {
                                     put("ok", false)
-                                    put("error", "Invalid $label.")
+                                    put("error", "Invalid server password.")
                                 },
                                 HttpStatusCode.Unauthorized
                             )
@@ -502,6 +499,156 @@ class MediaServerEngine(private val context: Context) {
                     proxyRemoteStreamWithRange(call, resolved)
                 }
 
+                // --- Two-Way Device Sync API (Liked, Recents, Most Played, Playlists, Last Played) ---
+                get("/api/v1/sync/state") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    val force = call.request.queryParameters["refresh"] == "1"
+                    val sync = withContext(Dispatchers.IO) { PlayerSyncBridge.getSyncState(context, force) }
+                    val localTracks = if (ServerConfig.isMusicEnabled(context)) repo.getTracks(force) else emptyList()
+                    val localById = localTracks.associateBy { it.id }
+
+                    // 1. Liked tracks (local + remote)
+                    val likedArr = JSONArray()
+                    val seenLiked = HashSet<Long>()
+                    for (r in sync.likedRemoteTracks) {
+                        val id = r.optLong("id")
+                        if (seenLiked.add(id)) likedArr.put(r)
+                    }
+                    for (id in sync.favoriteIds) {
+                        if (seenLiked.contains(id)) continue
+                        localById[id]?.let {
+                            seenLiked.add(id)
+                            likedArr.put(repo.trackToJson(it))
+                        }
+                    }
+
+                    // 2. Recently played (local + remote in exact app order)
+                    val recentArr = JSONArray()
+                    for (id in sync.recentlyPlayedIds) {
+                        val local = localById[id]
+                        if (local != null) {
+                            recentArr.put(repo.trackToJson(local))
+                        } else {
+                            sync.historyRemoteTracks[id]?.let { recentArr.put(it) }
+                        }
+                    }
+
+                    // 3. Most played (sorted by playCount DESC)
+                    val mostPlayedArr = JSONArray()
+                    sync.playCounts.entries
+                        .sortedByDescending { it.value }
+                        .take(60)
+                        .forEach { (id, count) ->
+                            val local = localById[id]
+                            if (local != null) {
+                                mostPlayedArr.put(repo.trackToJson(local).put("playCount", count))
+                            } else {
+                                sync.historyRemoteTracks[id]?.let { rem ->
+                                    mostPlayedArr.put(JSONObject(rem.toString()).put("playCount", count))
+                                }
+                            }
+                        }
+
+                    // 4. Last added (most recently added local tracks)
+                    val lastAddedArr = repo.tracksToJsonArray(localTracks.take(60))
+
+                    // 5. Device custom playlists
+                    val playlistsArr = JSONArray()
+                    for (pl in sync.customPlaylists) {
+                        val plTracks = JSONArray()
+                        var firstArt = ""
+                        for (tid in pl.trackIds) {
+                            val local = localById[tid]
+                            if (local != null) {
+                                val j = repo.trackToJson(local)
+                                if (firstArt.isEmpty()) firstArt = j.optString("artUrl")
+                                plTracks.put(j)
+                            } else {
+                                sync.historyRemoteTracks[tid]?.let { rem ->
+                                    if (firstArt.isEmpty()) firstArt = rem.optString("artUrl")
+                                    plTracks.put(rem)
+                                }
+                            }
+                        }
+                        playlistsArr.put(
+                            JSONObject().apply {
+                                put("id", pl.id)
+                                put("name", pl.name)
+                                put("trackCount", plTracks.length())
+                                put("artUrl", firstArt)
+                                put("tracks", plTracks)
+                            }
+                        )
+                    }
+
+                    // 6. Last played session
+                    val lastSessionObj = sync.playbackSession?.let { s ->
+                        val qArr = JSONArray()
+                        for (tid in s.playlistIds) {
+                            val local = localById[tid]
+                            if (local != null) {
+                                qArr.put(repo.trackToJson(local))
+                            } else {
+                                (s.remoteTracks[tid] ?: sync.historyRemoteTracks[tid])?.let { qArr.put(it) }
+                            }
+                        }
+                        if (qArr.length() == 0) {
+                            localById[s.trackId]?.let { qArr.put(repo.trackToJson(it)) }
+                                ?: (s.remoteTracks[s.trackId] ?: sync.historyRemoteTracks[s.trackId])?.let { qArr.put(it) }
+                        }
+                        if (qArr.length() == 0) null else {
+                            JSONObject().apply {
+                                put("trackId", s.trackId)
+                                put("index", s.index.coerceIn(0, (qArr.length() - 1).coerceAtLeast(0)))
+                                put("source", s.source)
+                                put("queue", qArr)
+                            }
+                        }
+                    }
+
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("synced", sync.available)
+                            put("likedTracks", likedArr)
+                            put("recentlyPlayed", recentArr)
+                            put("mostPlayed", mostPlayedArr)
+                            put("lastAdded", lastAddedArr)
+                            put("playlists", playlistsArr)
+                            if (lastSessionObj != null) put("lastPlayed", lastSessionObj)
+                        }
+                    )
+                }
+
+                post("/api/v1/sync/like") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@post
+                    val body = try { call.receiveText() } catch (_: Throwable) { "{}" }
+                    val isFav = withContext(Dispatchers.IO) { PlayerSyncBridge.toggleFavorite(context, body) }
+                    call.respondJson(
+                        JSONObject().apply {
+                            put("ok", isFav != null)
+                            if (isFav != null) put("isFavorite", isFav)
+                        }
+                    )
+                }
+
+                post("/api/v1/sync/play") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@post
+                    val body = try { call.receiveText() } catch (_: Throwable) { "{}" }
+                    val ok = withContext(Dispatchers.IO) { PlayerSyncBridge.recordPlay(context, body) }
+                    call.respondJson(JSONObject().apply { put("ok", ok) })
+                }
+
+                post("/api/v1/sync/session") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@post
+                    val body = try { call.receiveText() } catch (_: Throwable) { "{}" }
+                    val ok = withContext(Dispatchers.IO) { PlayerSyncBridge.savePlaybackSession(context, body) }
+                    call.respondJson(JSONObject().apply { put("ok", ok) })
+                }
+
                 // --- Devices API ---
                 get("/api/v1/devices") {
                     applySecurityHeaders(call)
@@ -539,17 +686,67 @@ class MediaServerEngine(private val context: Context) {
                     }
                 }
 
-                // --- Subtitles (WebVTT with automatic SRT conversion) ---
+                // --- Video Audio & Subtitle Track Discovery ---
+                get("/api/v1/videos/{id}/tracks") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isVideoEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("error", "Video sharing is disabled") }, HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
+                    val video = repo.findVideo(id) ?: return@get call.respondText("Not Found", status = HttpStatusCode.NotFound)
+                    val info = withContext(Dispatchers.IO) {
+                        VideoTrackExtractor.inspectVideoTracks(context, video.id, video.contentUri, video.dataPath)
+                    }
+                    call.respondJson(info)
+                }
+
+                // --- Subtitles (WebVTT: external SRT/VTT + embedded MKV/MP4 tracks) ---
                 get("/api/v1/subtitles/video/{id}") {
                     applySecurityHeaders(call)
                     requireAuth(call) ?: return@get
                     val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
-                    val vtt = withContext(Dispatchers.IO) { repo.getVideoSubtitleWebVtt(id) }
+                    val extIdx = call.request.queryParameters["ext"]?.toIntOrNull()
+                    val embIdx = call.request.queryParameters["embedded"]?.toIntOrNull()
+                    val vtt = withContext(Dispatchers.IO) { repo.getVideoSubtitleWebVtt(id, extIdx, embIdx) }
                     if (vtt == null) {
                         call.respondText("Not Found", status = HttpStatusCode.NotFound)
                     } else {
                         call.respondText(vtt, ContentType.parse("text/vtt; charset=utf-8"))
                     }
+                }
+
+                // --- Extracted / Transcoded Audio Track Stream for Videos ---
+                get("/api/v1/stream/video/{id}/audio/{trackIndex}") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@get
+                    if (!ServerConfig.isVideoEnabled(context)) {
+                        call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                        return@get
+                    }
+                    val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
+                    val trackIdx = call.parameters["trackIndex"]?.toIntOrNull() ?: return@get call.respondText("Bad track", status = HttpStatusCode.BadRequest)
+                    val video = repo.findVideo(id) ?: return@get call.respondText("Not Found", status = HttpStatusCode.NotFound)
+                    val extracted = withContext(Dispatchers.IO) {
+                        VideoTrackExtractor.getOrExtractAudioTrack(context, video.id, video.contentUri, trackIdx)
+                    }
+                    if (extracted == null) {
+                        call.respondJson(
+                            JSONObject().apply {
+                                put("ok", false)
+                                put("error", "Audio codec is not supported by Android MediaCodec on this phone. Use Copy Stream URL for VLC / MPV.")
+                            },
+                            HttpStatusCode.UnsupportedMediaType
+                        )
+                        return@get
+                    }
+                    streamContentUriWithRange(
+                        call,
+                        Uri.fromFile(extracted.file),
+                        extracted.mimeType,
+                        extracted.file.length()
+                    )
                 }
 
                 // --- HTTP Range Streaming (RFC 7233 206 Partial Content) ---
