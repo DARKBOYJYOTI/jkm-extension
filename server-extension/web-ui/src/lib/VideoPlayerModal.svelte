@@ -409,7 +409,9 @@
         const primary = audioTracks[0];
         activeAudioTrackIndex = primary.index;
         if (!primary.browserSupported) {
-          selectAudioTrack(primary);
+          // Start cleanly from 0 if we just opened the video (<2.5s) to avoid keyframe seek offset
+          const startAt = currentTime < 2.5 ? 0 : currentTime;
+          switchToRemux(primary.index, startAt);
         }
       }
     } catch {}

@@ -126,8 +126,11 @@ object VideoTrackExtractor {
         if (inputPath.isNullOrBlank()) return null
 
         val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context) ?: return null
-        val args = mutableListOf("-y", "-nostdin", "-loglevel", "warning")
+        val args = mutableListOf("-y", "-nostdin", "-loglevel", "warning", "-fflags", "+genpts")
         if (startSec > 0.05) {
+            // -noaccurate_seek forces both copied video AND transcoded audio to start
+            // from the exact same keyframe timestamp, preventing audio-ahead-of-video drift.
+            args.add("-noaccurate_seek")
             args.add("-ss")
             args.add(String.format(Locale.US, "%.2f", startSec))
         }
@@ -144,6 +147,7 @@ object VideoTrackExtractor {
         }
         args.addAll(
             listOf(
+                "-af", "aresample=async=1",
                 "-c:a", "aac",
                 "-ac", "2",
                 "-ar", "48000",
@@ -151,7 +155,7 @@ object VideoTrackExtractor {
                 "-max_muxing_queue_size", "1024",
                 "-avoid_negative_ts", "make_zero",
                 "-f", "mp4",
-                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof+negative_cts_offsets",
                 pipePath
             )
         )
