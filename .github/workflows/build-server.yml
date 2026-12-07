@@ -58,12 +58,16 @@ jobs:
       - name: Build signed server-extension release APK
         run: ./gradlew --no-daemon :server-extension:assembleRelease
 
-      - name: Stage named APK
+      - name: Stage named APKs
         run: |
           mkdir -p dist-server
-          cp server-extension/build/outputs/apk/release/server-extension-release.apk dist-server/jk-server-extension-release.apk
+          for f in server-extension/build/outputs/apk/release/server-extension-*-release.apk; do
+            base=$(basename "$f")
+            cp "$f" "dist-server/jk-$base"
+          done
+          ls -lh dist-server/
 
-      - name: Upload server extension APK artifact
+      - name: Upload server extension APK artifacts
         uses: actions/upload-artifact@v4
         with:
           name: jk-server-extension-release

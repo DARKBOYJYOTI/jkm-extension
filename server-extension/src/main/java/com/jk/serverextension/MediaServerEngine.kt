@@ -741,7 +741,7 @@ class MediaServerEngine(private val context: Context) {
                     val trackIdx = call.parameters["trackIndex"]?.toIntOrNull() ?: return@get call.respondText("Bad track", status = HttpStatusCode.BadRequest)
                     val video = repo.findVideo(id) ?: return@get call.respondText("Not Found", status = HttpStatusCode.NotFound)
                     val extracted = withContext(Dispatchers.IO) {
-                        VideoTrackExtractor.getOrExtractAudioTrack(context, video.id, video.contentUri, trackIdx)
+                        VideoTrackExtractor.getOrExtractAudioTrack(context, video.id, video.contentUri, video.dataPath, trackIdx)
                     }
                     if (extracted == null) {
                         call.respondJson(

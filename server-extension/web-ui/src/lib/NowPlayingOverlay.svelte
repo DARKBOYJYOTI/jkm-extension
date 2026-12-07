@@ -24,10 +24,15 @@
     onToggleShuffle,
     onCycleRepeat,
     onToggleLike,
-    onSelectQueueIndex
+    onSelectQueueIndex,
+    onReorderQueue,
+    onQueueContextMenu
   } = $props();
 
   let mobileQueueOpen = $state(false);
+  let mobileQueueClosing = $state(false);
+  let dragFromIdx = $state(-1);
+  let dragOverIdx = $state(-1);
 
   const seekPct = $derived(
     duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0
@@ -35,6 +40,50 @@
   const safeDur = $derived(
     Number.isFinite(duration) && duration > 0 ? duration : (track?.durationMs || 0) / 1000
   );
+
+  function openMobileQueue() {
+    mobileQueueClosing = false;
+    mobileQueueOpen = true;
+  }
+
+  function closeMobileQueue() {
+    if (!mobileQueueOpen || mobileQueueClosing) return;
+    mobileQueueClosing = true;
+    setTimeout(() => {
+      mobileQueueOpen = false;
+      mobileQueueClosing = false;
+    }, 200);
+  }
+
+  function handleDragStart(idx, e) {
+    dragFromIdx = idx;
+    dragOverIdx = idx;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', String(idx)); } catch {}
+    }
+  }
+
+  function handleDragOver(idx, e) {
+    e.preventDefault();
+    if (dragFromIdx !== -1 && idx !== dragOverIdx) {
+      dragOverIdx = idx;
+    }
+  }
+
+  function handleDrop(idx, e) {
+    e.preventDefault();
+    if (dragFromIdx !== -1 && dragFromIdx !== idx) {
+      onReorderQueue?.(dragFromIdx, idx);
+    }
+    dragFromIdx = -1;
+    dragOverIdx = -1;
+  }
+
+  function handleDragEnd() {
+    dragFromIdx = -1;
+    dragOverIdx = -1;
+  }
 </script>
 
 <div class="ytm-np" class:closing>
@@ -47,7 +96,7 @@
     <button
       class="np-chev"
       onclick={() => {
-        if (mobileQueueOpen) mobileQueueOpen = false;
+        if (mobileQueueOpen) closeMobileQueue();
         else onClose?.();
       }}
       aria-label="Minimize player"
@@ -70,7 +119,7 @@
     </button>
   </div>
 
-  <!-- Main Responsive Split Layout (YouTube Music Desktop + Tablet + Mobile) -->
+  <!-- Main Responsive Split Layout -->
   <div class="ytm-np-grid" class:mobile-queue-active={mobileQueueOpen}>
     <!-- Left / Main Large Artwork & Mobile Controls -->
     <div class="ytm-np-left">
@@ -123,14 +172,18 @@
           </button>
         </div>
 
-        <button class="np-upnext-toggle" onclick={() => (mobileQueueOpen = true)}>
+        <button class="np-upnext-toggle" onclick={openMobileQueue}>
           UP NEXT ({queue.length}) ▴
         </button>
       </div>
     </div>
 
-    <!-- Right Panel: UP NEXT Queue (Split on Desktop, Dedicated Clean Drawer on Mobile/Narrow Window) -->
-    <aside class="ytm-np-right" class:mobile-open={mobileQueueOpen}>
+    <!-- Right Panel: UP NEXT Queue with 3-line Drag Handle & Right-Click Menu -->
+    <aside
+      class="ytm-np-right"
+      class:mobile-open={mobileQueueOpen}
+      class:mobile-closing={mobileQueueClosing}
+    >
       <div class="upnext-header">
         <div class="upnext-tab active">UP NEXT</div>
         <div class="upnext-meta">
@@ -140,16 +193,32 @@
             <span class="radio-tag">🌐 Auto Radio</span>
           {/if}
           <span class="tabular">{queue.length} tracks</span>
-          <button class="mobile-q-close" onclick={() => (mobileQueueOpen = false)}>Player ▾</button>
+          <button class="mobile-q-close" onclick={closeMobileQueue}>Player ▾</button>
         </div>
       </div>
 
       <div class="upnext-list">
         {#each queue as item, idx (item.id + '_' + idx)}
-          <button
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
             class="upnext-row"
             class:active={idx === currentIndex}
+            class:dragging={idx === dragFromIdx}
+            class:drag-over={idx === dragOverIdx && dragFromIdx !== -1 && dragFromIdx !== idx}
+            draggable="true"
+            ondragstart={(e) => handleDragStart(idx, e)}
+            ondragover={(e) => handleDragOver(idx, e)}
+            ondrop={(e) => handleDrop(idx, e)}
+            ondragend={handleDragEnd}
             onclick={() => onSelectQueueIndex?.(idx)}
+            onkeydown={(e) => e.key === 'Enter' && onSelectQueueIndex?.(idx)}
+            oncontextmenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onQueueContextMenu?.(e, item, idx);
+            }}
+            role="button"
+            tabindex="0"
           >
             <div class="un-thumb">
               <MediaImage src={artUrlResolver(item.artUrl)} alt="" fallback="♪" />
@@ -166,7 +235,13 @@
             {:else}
               <span class="un-dur tabular">{formatTime(item.durationMs)}</span>
             {/if}
-          </button>
+            <!-- 3-line drag handle (also right-clickable for queue menu) -->
+            <span class="drag-handle" title="Drag to reorder">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M4 7h16M4 12h16M4 17h16" stroke-linecap="round" />
+              </svg>
+            </span>
+          </div>
         {/each}
       </div>
     </aside>
@@ -200,7 +275,16 @@
     from { opacity: 1; transform: translateY(0) scale(1); }
     to { opacity: 0; transform: translateY(36px) scale(0.985); }
   }
-  :global([data-animations='off']) .ytm-np {
+  @keyframes qSlideUp {
+    from { opacity: 0; transform: translateY(28px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes qSlideDown {
+    from { opacity: 1; transform: translateY(0); }
+    to { opacity: 0; transform: translateY(28px); }
+  }
+  :global([data-animations='off']) .ytm-np,
+  :global([data-animations='off']) .ytm-np-right {
     animation: none !important;
   }
 
@@ -240,14 +324,14 @@
     background: rgba(255, 255, 255, 0.16);
   }
   .np-like-btn.liked { color: #f43f5e; }
-  .np-source-lbl { font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, 0.72); }
+  .np-source-lbl { font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, 0.78); }
 
   .ytm-np-grid {
     position: relative;
     z-index: 2;
     flex: 1;
     display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(300px, 420px);
+    grid-template-columns: minmax(0, 1.35fr) minmax(300px, 430px);
     gap: 36px;
     padding: 12px 44px 24px;
     min-height: 0;
@@ -304,13 +388,13 @@
     align-items: center;
     gap: 10px;
     font-size: 12px;
-    color: #94a3b8;
+    color: #bcc7d8;
   }
   .mobile-q-close {
     display: none;
     padding: 5px 10px;
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.12);
     color: #fff;
     font-size: 12px;
     font-weight: 600;
@@ -328,19 +412,23 @@
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
   }
   .upnext-row {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 11px;
     padding: 8px 10px;
     border-radius: 10px;
     text-align: left;
-    transition: background-color 0.12s ease;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
   }
   .upnext-row:hover { background: rgba(255, 255, 255, 0.07); }
   .upnext-row.active { background: rgba(255, 255, 255, 0.12); }
+  .upnext-row.dragging { opacity: 0.45; }
+  .upnext-row.drag-over { border-top: 2px solid #f43f5e; background: rgba(244, 63, 94, 0.12); }
   .un-thumb {
     width: 44px;
     height: 44px;
@@ -361,12 +449,23 @@
   .globe-mini { font-size: 11px; margin-right: 4px; }
   .un-sub {
     font-size: 12px;
-    color: #94a3b8;
+    color: #bcc7d8;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .un-dur { font-size: 12px; color: #64748b; }
+  .un-dur { font-size: 12px; color: #92a1b8; }
+  .drag-handle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+    color: #92a1b8;
+    cursor: grab;
+    flex-shrink: 0;
+  }
+  .drag-handle:hover { color: #fff; }
+  .drag-handle:active { cursor: grabbing; }
 
   .np-spin {
     width: 24px;
@@ -388,7 +487,6 @@
     .ytm-np-art { width: min(400px, 54vh, 100%); }
   }
 
-  /* Narrow / Mobile: clean switch between Player and Full-Height Queue (Zero Overlap!) */
   @media (max-width: 860px) {
     .ytm-np { left: 0; bottom: 0; z-index: 70; }
     .ytm-np-grid {
@@ -421,7 +519,7 @@
       display: flex;
       justify-content: space-between;
       font-size: 12px;
-      color: #94a3b8;
+      color: #bcc7d8;
       margin-top: 6px;
     }
     .np-m-transport {
@@ -461,7 +559,13 @@
       border-left: none;
       padding-left: 0;
     }
-    .ytm-np-right.mobile-open { display: flex; }
+    .ytm-np-right.mobile-open {
+      display: flex;
+      animation: qSlideUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .ytm-np-right.mobile-closing {
+      animation: qSlideDown 0.2s cubic-bezier(0.4, 0, 1, 1) forwards;
+    }
     .mobile-q-close { display: inline-flex; }
   }
 </style>

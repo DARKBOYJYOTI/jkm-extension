@@ -17,6 +17,15 @@ android {
         versionName = "1.0.0"
     }
 
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            isUniversalApk = false
+        }
+    }
+
     signingConfigs {
         create("release") {
             val ksPath = System.getenv("JK_KEYSTORE_FILE")
@@ -61,6 +70,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1,DEPENDENCIES,INDEX.LIST,io.netty.versions.properties}"
         }
@@ -81,4 +93,5 @@ dependencies {
     implementation("io.ktor:ktor-server-status-pages:3.6.0")
     implementation("io.ktor:ktor-server-auto-head-response:3.6.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("com.antonkarpenko:ffmpeg-kit-audio:2.3.0")
 }

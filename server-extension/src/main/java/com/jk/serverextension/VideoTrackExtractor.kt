@@ -7,6 +7,9 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
+import com.arthenica.ffmpegkit.ReturnCode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -244,6 +247,7 @@ object VideoTrackExtractor {
         context: Context,
         videoId: Long,
         contentUri: Uri,
+        dataPath: String,
         trackIndex: Int
     ): ExtractedAudioResult? {
         val cacheDir = File(context.cacheDir, "jk_server_audio").apply { mkdirs() }
@@ -264,10 +268,17 @@ object VideoTrackExtractor {
             val mime = format.getString(MediaFormat.KEY_MIME)?.lowercase(Locale.ROOT).orEmpty()
             if (!mime.startsWith("audio/")) return null
 
+            var audioOrdinal = 0
+            for (i in 0 until trackIndex) {
+                val m = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.lowercase(Locale.ROOT).orEmpty()
+                if (m.startsWith("audio/")) audioOrdinal++
+            }
+
             val ok = if (mime in MUXER_COPY_AUDIO_MIMES) {
                 remuxAudioTrackToM4a(extractor, trackIndex, format, tmpFile)
             } else {
-                transcodeAudioTrackToAacM4a(extractor, trackIndex, format, mime, tmpFile)
+                transcodeAudioWithFfmpeg(context, contentUri, dataPath, audioOrdinal, tmpFile) ||
+                    transcodeAudioTrackToAacM4a(extractor, trackIndex, format, mime, tmpFile)
             }
             if (ok && tmpFile.exists() && tmpFile.length() > 1024L) {
                 if (outFile.exists()) outFile.delete()
@@ -282,6 +293,41 @@ object VideoTrackExtractor {
             null
         } finally {
             try { extractor.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun transcodeAudioWithFfmpeg(
+        context: Context,
+        contentUri: Uri,
+        dataPath: String,
+        audioOrdinal: Int,
+        outFile: File
+    ): Boolean {
+        return try {
+            val inputPath = if (dataPath.isNotBlank() && File(dataPath).canRead()) {
+                dataPath
+            } else {
+                FFmpegKitConfig.getSafParameterForRead(context, contentUri)
+            }
+            if (inputPath.isNullOrBlank()) return false
+            val args = arrayOf(
+                "-y",
+                "-i", inputPath,
+                "-map", "0:a:$audioOrdinal",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-ac", "2",
+                "-ar", "48000",
+                "-c:a", "aac",
+                "-b:a", "160k",
+                "-movflags", "+faststart",
+                outFile.absolutePath
+            )
+            val session = FFmpegKit.executeWithArguments(args)
+            ReturnCode.isSuccess(session.returnCode) && outFile.exists() && outFile.length() > 1024L
+        } catch (_: Throwable) {
+            false
         }
     }
 
