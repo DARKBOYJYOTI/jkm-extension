@@ -45,7 +45,8 @@ object PlayerSyncBridge {
         val musicBlacklistedFiles: Set<String> = emptySet(),
         val videoBlacklistedFolders: Set<String> = emptySet(),
         val videoBlacklistedFiles: Set<String> = emptySet(),
-        val filterShortAudio: Boolean = true
+        val filterShortAudio: Boolean = true,
+        val disabledExtensionPackages: Set<String> = emptySet()
     )
 
     @Volatile private var cachedState: PlayerSyncState? = null
