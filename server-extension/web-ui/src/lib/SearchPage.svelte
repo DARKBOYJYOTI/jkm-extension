@@ -1,5 +1,4 @@
 <script>
-  import { onMount, tick } from 'svelte';
   import { formatBytes, formatTime, mediaUrl, resolutionBadge } from './api.js';
   import { normalizeSearchText, searchScore, splitArtistNames, videoFuzzyMatch } from './searchUtils.js';
   import MediaImage from './MediaImage.svelte';
@@ -7,8 +6,6 @@
   let {
     mode = 'music', // 'music' | 'videos'
     query = '',
-    onQueryChange,
-    onClose,
     // Music props
     tracks = [],
     albums = [],
@@ -35,7 +32,6 @@
     onVideoFolderContextMenu
   } = $props();
 
-  let inputEl;
   let musicFilter = $state('All'); // All | Online | Songs | Albums | Artists | Folders
   let videoFilter = $state('All'); // All | Folders | Videos
 
@@ -157,53 +153,10 @@
       matchedArtists.length > 0 ||
       matchedMusicFolders.length > 0
   );
-
-  onMount(async () => {
-    await tick();
-    inputEl?.focus();
-  });
-
-  $effect(() => {
-    // Re-focus when switching mode while open
-    mode;
-    tick().then(() => inputEl?.focus());
-  });
 </script>
 
 <div class="sp-wrap">
-  <!-- Dedicated Search Top Bar (Android-style Back + Auto-Focused Pill Input) -->
-  <div class="sp-header">
-    <button class="sp-back" onclick={() => onClose?.()} aria-label="Back">
-      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2">
-        <path d="M19 12H5M12 19l-7-7 7-7" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-    </button>
-
-    <div class="sp-input-pill" class:video-mode={mode === 'videos'}>
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-        <circle cx="11" cy="11" r="7" />
-        <path d="M21 21l-4.35-4.35" stroke-linecap="round" />
-      </svg>
-      <input
-        bind:this={inputEl}
-        type="text"
-        value={query}
-        placeholder={mode === 'music' ? 'Search songs, albums, artists, folders…' : 'Search videos, folders…'}
-        oninput={(e) => onQueryChange?.(e.currentTarget.value)}
-        onkeydown={(e) => {
-          if (e.key === 'Escape') onClose?.();
-        }}
-      />
-      {#if mode === 'music' && searchingOnline}
-        <span class="sp-spin"></span>
-      {/if}
-      {#if query}
-        <button class="sp-clear" aria-label="Clear search" onclick={() => { onQueryChange?.(''); inputEl?.focus(); }}>✕</button>
-      {/if}
-    </div>
-  </div>
-
-  <!-- Filter Pills (Matching Android SearchScreen.kt & VideoSearchScreen.kt) -->
+  <!-- Filter Pills (Centered, Matching Android SearchScreen.kt & VideoSearchScreen.kt) -->
   {#if mode === 'music'}
     <div class="sp-pills">
       {#each musicFilters as f}
@@ -468,49 +421,6 @@
     flex-direction: column;
     gap: 16px;
   }
-  .sp-header {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-  .sp-back {
-    width: 42px;
-    height: 42px;
-    border-radius: 50%;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    color: var(--text);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-  .sp-back:hover { background: var(--bg-card-hover); }
-
-  .sp-input-pill {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    gap: 11px;
-    padding: 11px 18px;
-    border-radius: 99px;
-    background: var(--bg-input);
-    border: 1.5px solid var(--border-strong);
-    color: var(--text-muted);
-    transition: border-color 0.14s ease;
-  }
-  .sp-input-pill:focus-within { border-color: var(--music); }
-  .sp-input-pill.video-mode:focus-within { border-color: var(--video); }
-  .sp-input-pill input {
-    flex: 1;
-    background: transparent;
-    border: none;
-    outline: none;
-    font-size: 15.5px;
-    color: var(--text);
-  }
-  .sp-clear { color: var(--text-muted); font-size: 15px; padding: 2px 4px; }
-  .sp-clear:hover { color: var(--text); }
   .sp-spin {
     width: 16px; height: 16px; border: 2px solid var(--music-soft);
     border-top-color: var(--music); border-radius: 50%; animation: spSpin 0.7s linear infinite;
@@ -519,12 +429,11 @@
 
   .sp-pills {
     display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
     gap: 8px;
-    overflow-x: auto;
     padding-bottom: 2px;
-    scrollbar-width: none;
   }
-  .sp-pills::-webkit-scrollbar { display: none; }
   .sp-pill {
     flex-shrink: 0;
     padding: 8px 18px;

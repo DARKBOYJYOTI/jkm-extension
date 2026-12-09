@@ -168,7 +168,8 @@ object PlayerSyncBridge {
                 musicBlacklistedFiles = jsonArrayToSet(root.optJSONArray("musicBlacklistedFiles")),
                 videoBlacklistedFolders = jsonArrayToSet(root.optJSONArray("videoBlacklistedFolders")),
                 videoBlacklistedFiles = jsonArrayToSet(root.optJSONArray("videoBlacklistedFiles")),
-                filterShortAudio = root.optBoolean("filterShortAudio", true)
+                filterShortAudio = root.optBoolean("filterShortAudio", true),
+                disabledExtensionPackages = jsonArrayToSet(root.optJSONArray("disabledExtensionPackages"))
             )
         } catch (_: Throwable) {
             PlayerSyncState(available = false)

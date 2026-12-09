@@ -51,10 +51,17 @@ object OnlineExtensionBridge {
             emptyList()
         }
 
+        val disabledPkgs = try {
+            PlayerSyncBridge.getSyncState(context).disabledExtensionPackages
+        } catch (_: Throwable) {
+            emptySet()
+        }
+
         val out = mutableListOf<MusicSourceExt>()
         val seen = mutableSetOf<String>()
         for (ri in services) {
             val svc = ri.serviceInfo ?: continue
+            if (svc.packageName in disabledPkgs) continue
             val meta = svc.metaData ?: continue
             val authority = meta.getString(META_AUTHORITY)?.trim().orEmpty()
             if (authority.isEmpty() || !seen.add(authority)) continue

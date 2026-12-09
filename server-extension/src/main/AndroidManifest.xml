@@ -50,6 +50,9 @@
             <meta-data
                 android:name="com.jk.mediaplayer.extension.api_version"
                 android:value="1" />
+            <meta-data
+                android:name="com.jk.mediaplayer.extension.update_url"
+                android:value="https://raw.githubusercontent.com/DARKBOYJYOTI/jkm-extension/main/extensions.json" />
         </service>
 
         <!-- Foreground service hosting the embedded Ktor HTTP server & Svelte Web UI -->

@@ -123,12 +123,19 @@
   let lastRadioSeedKey = '';
   let sessionRestoredOnce = false;
 
-  // YouTube Music Smart Progress Bar Hover State
+  // YouTube Music Smart Progress Bar Hover State (GPU-composited, rAF-throttled)
   let progressHitEl = $state(null);
   let progressHovering = $state(false);
   let progressDragging = $state(false);
   let hoverPct = $state(0);
   let hoverTimeSec = $state(0);
+  let hoverTipX = $state(28);
+  let progressRect = null;
+  let progressRafId = 0;
+  let pendingClientX = 0;
+
+  // Same-Page Topbar Search Input ref
+  let searchInputEl = $state(null);
 
   // Video Player Modal
   let activeVideo = $state(null);
@@ -246,12 +253,23 @@
   );
 
   const showHeaderBack = $derived(
-    !searchOpen &&
-      ((activeTab === 'music' && (!!musicCollectionView || !!musicBrowseAll || !!activeMood)) ||
-        (activeTab === 'videos' && !!selectedVideoFolder))
+    searchOpen ||
+      (activeTab === 'music' && (!!musicCollectionView || !!musicBrowseAll || !!activeMood)) ||
+      (activeTab === 'videos' && !!selectedVideoFolder)
   );
 
+  function closeSearchMode() {
+    searchOpen = false;
+    if (activeTab === 'music') musicSearchQuery = '';
+    else videoSearchQuery = '';
+    searchInputEl?.blur();
+  }
+
   function handleHeaderBack() {
+    if (searchOpen) {
+      closeSearchMode();
+      return;
+    }
     if (activeTab === 'music') {
       if (musicCollectionView) musicCollectionView = null;
       else if (musicBrowseAll) musicBrowseAll = null;
@@ -361,33 +379,65 @@
     barVolTimer = setTimeout(() => (barVolToast = ''), 900);
   }
 
-  // YouTube Music Smart Progress Bar
+  // YouTube Music Smart Progress Bar (zero-reflow cached rect + rAF throttle)
+  function refreshProgressRect() {
+    progressRect = progressHitEl ? progressHitEl.getBoundingClientRect() : null;
+    return progressRect;
+  }
+
   function computeProgressFromClientX(clientX) {
-    if (!progressHitEl) return { pct: 0, sec: 0 };
-    const rect = progressHitEl.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    return { pct: ratio * 100, sec: ratio * (safeDuration || 0) };
+    const rect = progressRect || refreshProgressRect();
+    if (!rect || rect.width <= 0) return { pct: 0, sec: 0, tipX: 28 };
+    const localX = Math.max(0, Math.min(rect.width, clientX - rect.left));
+    const ratio = localX / rect.width;
+    const tipX = Math.max(28, Math.min(rect.width - 28, localX));
+    return { pct: ratio * 100, sec: ratio * (safeDuration || 0), tipX };
+  }
+
+  function handleProgressEnter(e) {
+    refreshProgressRect();
+    progressHovering = true;
+    const { pct, sec, tipX } = computeProgressFromClientX(e.clientX);
+    hoverPct = pct;
+    hoverTimeSec = sec;
+    hoverTipX = tipX;
+  }
+
+  function handleProgressLeave() {
+    if (!progressDragging) {
+      progressHovering = false;
+      progressRect = null;
+    }
   }
 
   function handleProgressMove(e) {
-    const { pct, sec } = computeProgressFromClientX(e.clientX);
-    hoverPct = pct;
-    hoverTimeSec = sec;
-    if (progressDragging) seekAudio(sec);
+    pendingClientX = e.clientX;
+    if (progressRafId) return;
+    progressRafId = requestAnimationFrame(() => {
+      progressRafId = 0;
+      const { pct, sec, tipX } = computeProgressFromClientX(pendingClientX);
+      hoverPct = pct;
+      hoverTimeSec = sec;
+      hoverTipX = tipX;
+      if (progressDragging) seekAudio(sec);
+    });
   }
 
   function handleProgressDown(e) {
+    refreshProgressRect();
     progressDragging = true;
     progressHovering = true;
-    const { pct, sec } = computeProgressFromClientX(e.clientX);
+    const { pct, sec, tipX } = computeProgressFromClientX(e.clientX);
     hoverPct = pct;
     hoverTimeSec = sec;
+    hoverTipX = tipX;
     seekAudio(sec);
     e.currentTarget?.setPointerCapture?.(e.pointerId);
   }
 
   function handleProgressUp(e) {
     progressDragging = false;
+    progressRect = null;
     e.currentTarget?.releasePointerCapture?.(e.pointerId);
   }
 
@@ -700,20 +750,29 @@
     }
   }
 
+  function filterByOnlineAccess(list) {
+    if (!Array.isArray(list)) return [];
+    return onlineAvailable ? list : list.filter((t) => !t?.isOnline);
+  }
+
   async function loadSyncState(forceRefresh = false) {
     try {
       const qs = forceRefresh ? '?refresh=1' : '';
       const s = await apiFetch(`/api/v1/sync/state${qs}`);
       deviceSynced = !!s.synced;
-      likedTracks = s.likedTracks || [];
-      recentlyPlayed = s.recentlyPlayed || [];
-      mostPlayed = s.mostPlayed || [];
-      lastAdded = s.lastAdded || [];
-      devicePlaylists = s.playlists || [];
+      likedTracks = filterByOnlineAccess(s.likedTracks || []);
+      recentlyPlayed = filterByOnlineAccess(s.recentlyPlayed || []);
+      mostPlayed = filterByOnlineAccess(s.mostPlayed || []);
+      lastAdded = filterByOnlineAccess(s.lastAdded || []);
+      devicePlaylists = (s.playlists || []).map((pl) => ({
+        ...pl,
+        tracks: filterByOnlineAccess(pl.tracks || [])
+      }));
 
-      if (!sessionRestoredOnce && !currentTrack && s.lastPlayed?.queue?.length) {
+      const restoredQueue = filterByOnlineAccess(s.lastPlayed?.queue || []);
+      if (!sessionRestoredOnce && !currentTrack && restoredQueue.length) {
         sessionRestoredOnce = true;
-        queue = s.lastPlayed.queue;
+        queue = restoredQueue;
         currentIndex = Math.max(0, Math.min(s.lastPlayed.index || 0, queue.length - 1));
         currentSource = s.lastPlayed.source || 'Last Played';
         const tr = queue[currentIndex];
@@ -736,20 +795,33 @@
 
       const calls = [];
       if (sum.musicEnabled) {
+        // Resolve online extension status first so sync state cleanly filters online tracks when unavailable
+        try {
+          const st = await apiFetch('/api/v1/online/status');
+          onlineAvailable = !!st.available;
+          onlineExtensions = st.extensions || [];
+        } catch {
+          onlineAvailable = false;
+          onlineExtensions = [];
+        }
+        if (!onlineAvailable) {
+          onlineQuickPicks = [];
+          onlineMoodChips = [];
+          onlineTrending = [];
+          onlineAlbums = [];
+          activeMood = null;
+          moodTracks = [];
+        }
         calls.push(
           apiFetch('/api/v1/music/tracks').then((r) => (tracks = r.tracks || [])),
           apiFetch('/api/v1/music/albums').then((r) => (albums = r.albums || [])),
           apiFetch('/api/v1/music/artists').then((r) => (artists = r.artists || [])),
           apiFetch('/api/v1/music/folders').then((r) => (musicFolders = r.folders || [])),
-          loadSyncState(false),
-          apiFetch('/api/v1/online/status').then((r) => {
-            onlineAvailable = !!r.available;
-            onlineExtensions = r.extensions || [];
-            if (onlineAvailable && (!onlineQuickPicks.length || forceRefresh)) {
-              loadOnlineHome(forceRefresh ? Math.floor(Math.random() * 999) : 0);
-            }
-          })
+          loadSyncState(forceRefresh)
         );
+        if (onlineAvailable && (!onlineQuickPicks.length || forceRefresh)) {
+          calls.push(loadOnlineHome(forceRefresh ? Math.floor(Math.random() * 999) : 0));
+        }
       }
       if (sum.videoEnabled) {
         calls.push(
@@ -1059,6 +1131,7 @@
   onDestroy(() => {
     clearTimeout(searchTimer);
     if (barVolTimer) clearTimeout(barVolTimer);
+    if (progressRafId) cancelAnimationFrame(progressRafId);
     window.removeEventListener('keydown', handleGlobalKey);
     window.removeEventListener('contextmenu', handleContextMenu);
   });
@@ -1189,66 +1262,87 @@
 
     <!-- Main Workspace -->
     <main class="main">
-      <!-- 3-Column Header: Left Back | Centered Search Trigger | Right Sync -->
-      {#if !searchOpen}
-        <header class="topbar">
-          <div class="topbar-left">
-            {#if showHeaderBack}
-              <button class="header-back-btn" onclick={handleHeaderBack} aria-label="Go back">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2">
-                  <path d="M19 12H5M12 19l-7-7 7-7" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-                <span>Back</span>
-              </button>
-            {/if}
-          </div>
+      <!-- 3-Column Header: Left Back | Centered Live Search Box | Right Sync -->
+      <header class="topbar">
+        <div class="topbar-left">
+          {#if showHeaderBack}
+            <button class="header-back-btn" onclick={handleHeaderBack} aria-label="Go back">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M19 12H5M12 19l-7-7 7-7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>Back</span>
+            </button>
+          {/if}
+        </div>
 
-          <div class="topbar-center">
-            {#if activeTab === 'music' || activeTab === 'videos'}
-              <button
-                class="search-trigger"
-                onclick={() => {
+        <div class="topbar-center">
+          {#if activeTab === 'music' || activeTab === 'videos'}
+            <div class="search-box-wrap" class:active={searchOpen} class:video-mode={activeTab === 'videos'}>
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M21 21l-4.35-4.35" stroke-linecap="round" />
+              </svg>
+              <input
+                bind:this={searchInputEl}
+                type="text"
+                value={activeTab === 'music' ? musicSearchQuery : videoSearchQuery}
+                placeholder={activeTab === 'music'
+                  ? onlineAvailable
+                    ? 'Search local & online music…'
+                    : 'Search songs, albums, artists, folders…'
+                  : 'Search videos & folders…'}
+                onfocus={() => {
                   searchOpen = true;
                   closeNowPlaying();
                 }}
-              >
-                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="M21 21l-4.35-4.35" stroke-linecap="round" />
-                </svg>
-                <span>
-                  {#if activeTab === 'music'}
-                    {onlineAvailable ? 'Search local & online music…' : 'Search songs, albums, artists, folders…'}
-                  {:else}
-                    Search videos &amp; folders…
-                  {/if}
-                </span>
-              </button>
-            {/if}
-          </div>
+                oninput={(e) => {
+                  searchOpen = true;
+                  closeNowPlaying();
+                  const val = e.currentTarget.value;
+                  if (activeTab === 'music') musicSearchQuery = val;
+                  else videoSearchQuery = val;
+                }}
+                onkeydown={(e) => {
+                  if (e.key === 'Escape') closeSearchMode();
+                }}
+              />
+              {#if activeTab === 'music' && searchingOnline && searchOpen}
+                <span class="search-inline-spin"></span>
+              {/if}
+              {#if (activeTab === 'music' ? musicSearchQuery : videoSearchQuery) || searchOpen}
+                <button
+                  class="search-clear-btn"
+                  aria-label="Clear or close search"
+                  onclick={() => {
+                    const hasQ = activeTab === 'music' ? !!musicSearchQuery : !!videoSearchQuery;
+                    if (hasQ) {
+                      if (activeTab === 'music') musicSearchQuery = '';
+                      else videoSearchQuery = '';
+                      searchInputEl?.focus();
+                    } else {
+                      closeSearchMode();
+                    }
+                  }}
+                >
+                  ✕
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
 
-          <div class="topbar-right">
-            <button class="refresh-btn" onclick={() => loadAllLibrary(true)} disabled={loadingData}>
-              {loadingData ? 'Syncing…' : 'Sync'}
-            </button>
-          </div>
-        </header>
-      {/if}
+        <div class="topbar-right">
+          <button class="refresh-btn" onclick={() => loadAllLibrary(true)} disabled={loadingData}>
+            {loadingData ? 'Syncing…' : 'Sync'}
+          </button>
+        </div>
+      </header>
 
       <div class="content">
         {#if searchOpen && (activeTab === 'music' || activeTab === 'videos')}
           <SearchPage
             mode={activeTab}
             query={activeTab === 'music' ? musicSearchQuery : videoSearchQuery}
-            onQueryChange={(val) => {
-              if (activeTab === 'music') musicSearchQuery = val;
-              else videoSearchQuery = val;
-            }}
-            onClose={() => {
-              searchOpen = false;
-              if (activeTab === 'music') musicSearchQuery = '';
-              else videoSearchQuery = '';
-            }}
             {tracks}
             {albums}
             {artists}
@@ -2226,34 +2320,37 @@
           <div class="bar-vol-toast">{barVolToast}</div>
         {/if}
 
-        <!-- Smart 22px hover/click hit zone + floating time tooltip -->
+        <!-- Smart 22px hover/click hit zone + floating time tooltip (zero-reflow GPU composited) -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
           class="ytm-progress-hit"
           class:active={progressHovering || progressDragging}
           bind:this={progressHitEl}
-          onpointerenter={() => (progressHovering = true)}
-          onpointerleave={() => { if (!progressDragging) progressHovering = false; }}
+          onpointerenter={handleProgressEnter}
+          onpointerleave={handleProgressLeave}
           onpointermove={handleProgressMove}
           onpointerdown={handleProgressDown}
           onpointerup={handleProgressUp}
         >
           {#if progressHovering || progressDragging}
-            <div class="ytm-hover-tip tabular" style="left: clamp(28px, {hoverPct}%, calc(100% - 28px));">
+            <div class="ytm-hover-tip tabular" style="transform: translate3d({hoverTipX}px, 0, 0) translateX(-50%);">
               {formatTime(hoverTimeSec, true)}
             </div>
           {/if}
           <div class="ytm-progress-track">
-            {#if progressHovering || progressDragging}
-              <div class="ytm-progress-ghost" style="width: {hoverPct}%;"></div>
-            {/if}
+            <div
+              class="ytm-progress-ghost"
+              style="transform: scaleX({progressHovering || progressDragging ? hoverPct / 100 : 0}); opacity: {progressHovering || progressDragging ? 1 : 0};"
+            ></div>
             <div
               class="ytm-progress-fill"
-              style="width: {audioSeekPct}%; background: {audioLoading ? '#64748b' : 'var(--music)'};"
-            >
-              <span class="ytm-progress-knob"></span>
-            </div>
+              style="transform: scaleX({audioSeekPct / 100}); background: {audioLoading ? '#64748b' : 'var(--music)'};"
+            ></div>
           </div>
+          <span
+            class="ytm-progress-knob"
+            style="left: {audioSeekPct}%;"
+          ></span>
         </div>
 
         <div class="ytm-bar-left">
@@ -2529,13 +2626,32 @@
     background: var(--bg-input); border: 1px solid var(--border); font-size: 13px; font-weight: 600; color: var(--text);
   }
   .header-back-btn:hover { background: var(--bg-card-hover); }
-  .search-trigger {
+  .search-box-wrap {
     width: 100%; display: flex; align-items: center; gap: 10px;
-    padding: 10px 15px; border-radius: 12px; background: var(--bg-input); border: 1px solid var(--border);
-    color: var(--text-muted); font-size: 14px; text-align: left; cursor: text;
+    padding: 0 14px; height: 40px; border-radius: 12px;
+    background: var(--bg-input); border: 1px solid var(--border);
+    color: var(--text-muted); font-size: 14px;
     transition: border-color 0.14s ease, background-color 0.14s ease;
   }
-  .search-trigger:hover { border-color: var(--border-strong); background: var(--bg-card-hover); color: var(--text); }
+  .search-box-wrap:hover { border-color: var(--border-strong); background: var(--bg-card-hover); }
+  .search-box-wrap.active,
+  .search-box-wrap:focus-within { border-color: var(--music); background: var(--bg-card); color: var(--text); }
+  .search-box-wrap.video-mode.active,
+  .search-box-wrap.video-mode:focus-within { border-color: var(--video); }
+  .search-box-wrap input {
+    flex: 1; min-width: 0; height: 100%; background: transparent; border: none; outline: none;
+    font-size: 14px; color: var(--text);
+  }
+  .search-box-wrap input::placeholder { color: var(--text-muted); }
+  .search-inline-spin {
+    width: 14px; height: 14px; border: 2px solid var(--music-soft);
+    border-top-color: var(--music); border-radius: 50%; animation: spin 0.7s linear infinite; flex-shrink: 0;
+  }
+  .search-clear-btn {
+    width: 24px; height: 24px; border-radius: 7px; font-size: 13px;
+    color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .search-clear-btn:hover { background: var(--bg-row-hover); color: var(--text); }
   .refresh-btn {
     height: 38px; padding: 0 15px; border-radius: 11px; background: var(--bg-input); border: 1px solid var(--border);
     font-size: 13px; font-weight: 600; color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center;
@@ -2784,21 +2900,31 @@
     display: flex; align-items: center; cursor: pointer; z-index: 60; touch-action: none;
   }
   .ytm-progress-track {
-    position: relative; width: 100%; height: 3px; background: var(--track-bg); transition: height 0.14s ease;
+    position: relative; width: 100%; height: 3px; background: var(--track-bg);
+    pointer-events: none; transition: transform 0.14s ease; transform-origin: center;
   }
-  .ytm-progress-hit.active .ytm-progress-track { height: 5px; }
-  .ytm-progress-ghost { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(255, 255, 255, 0.26); pointer-events: none; }
-  .ytm-progress-fill { position: relative; height: 100%; pointer-events: none; }
+  .ytm-progress-hit.active .ytm-progress-track { transform: scaleY(1.65); }
+  .ytm-progress-ghost {
+    position: absolute; inset: 0; background: var(--border-strong, rgba(255, 255, 255, 0.28));
+    transform-origin: left center; will-change: transform, opacity;
+    pointer-events: none; transition: opacity 0.12s ease;
+  }
+  .ytm-progress-fill {
+    position: absolute; inset: 0; transform-origin: left center; will-change: transform;
+    pointer-events: none;
+  }
   .ytm-progress-knob {
-    position: absolute; right: -7px; top: 50%; transform: translateY(-50%) scale(0);
+    position: absolute; top: 50%; transform: translate(-50%, -50%) scale(0);
     width: 14px; height: 14px; border-radius: 50%; background: var(--music); border: 2px solid #fff;
-    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45); transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45); pointer-events: none;
+    transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
-  .ytm-progress-hit.active .ytm-progress-knob { transform: translateY(-50%) scale(1); }
+  .ytm-progress-hit.active .ytm-progress-knob { transform: translate(-50%, -50%) scale(1); }
   .ytm-hover-tip {
-    position: absolute; bottom: 18px; transform: translateX(-50%); padding: 4px 9px; border-radius: 6px;
+    position: absolute; left: 0; bottom: 18px; padding: 4px 9px; border-radius: 6px;
     background: #181a24; border: 1px solid rgba(255, 255, 255, 0.14); color: #fff;
-    font-size: 12px; font-weight: 700; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); pointer-events: none; white-space: nowrap;
+    font-size: 12px; font-weight: 700; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+    pointer-events: none; white-space: nowrap; will-change: transform;
   }
 
   .ytm-bar-left { display: flex; align-items: center; gap: 10px; }

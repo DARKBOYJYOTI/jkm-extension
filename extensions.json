@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "extensions": [
+    {
+      "id": "jkm-online-music",
+      "name": "JKM Online Music",
+      "description": "Stream online music, Quick Picks, Mood mixes, Trending charts, and New Releases inside JK Music.",
+      "packageName": "com.jk.jkmextension",
+      "authority": "com.jk.jkmextension.provider",
+      "type": "music",
+      "targets": ["music"],
+      "version": "1.2.3",
+      "versionCode": 6,
+      "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/download/v1.2.3/jkm-extension-v1.2.3.apk",
+      "releasePageUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/tag/v1.2.3",
+      "changelog": "Added Online Albums, Mood chips, Trending tracks, Shorts/Live YouTube URL support, and title/artist metadata on resolve."
+    },
+    {
+      "id": "jk-media-server",
+      "name": "JK Media Server",
+      "description": "Stream your phone's Music & Videos securely to Desktop & Web browsers over local Wi-Fi with unified Svelte Web UI and live remuxing.",
+      "packageName": "com.jk.serverextension",
+      "authority": "com.jk.serverextension.provider",
+      "type": "server",
+      "targets": ["music", "video"],
+      "version": "1.0.0",
+      "versionCode": 1,
+      "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/latest",
+      "releasePageUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases",
+      "assetPrefix": "jk-server-extension",
+      "changelog": "Unified Music & Videos Web UI, live audio remuxing for MKV/AC3/EAC3/DTS, mDNS (.local), two-way sync, and light/dark themes."
+    }
+  ]
+}
