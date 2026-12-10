@@ -2,6 +2,7 @@
   import { formatBytes, formatTime, mediaUrl, resolutionBadge } from './api.js';
   import { normalizeSearchText, searchScore, splitArtistNames, videoFuzzyMatch } from './searchUtils.js';
   import MediaImage from './MediaImage.svelte';
+  import Icon from './Icon.svelte';
 
   let {
     mode = 'music', // 'music' | 'videos'
@@ -203,11 +204,15 @@
           <p>Try searching with a different song, artist, or album name</p>
         </div>
       {:else}
+        <div
+          class="sp-dual-songs"
+          class:two-col={musicFilter === 'All' && onlineAvailable && (onlineSearchTracks.length > 0 || searchingOnline) && matchedTracks.length > 0}
+        >
         <!-- Online Music Results -->
         {#if onlineAvailable && (musicFilter === 'All' || musicFilter === 'Online') && (onlineSearchTracks.length > 0 || searchingOnline)}
           <section class="sp-sec">
             <div class="sp-sec-head">
-              <h3><span>🌐</span> Online ({onlineSearchTracks.length})</h3>
+              <h3><span class="sp-ic-badge"><Icon name="globe" size={16} /></span> Online ({onlineSearchTracks.length})</h3>
               {#if searchingOnline}<span class="sp-spin"></span>{/if}
             </div>
             {#if onlineSearchTracks.length}
@@ -224,7 +229,7 @@
                   >
                     <div class="sp-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
                     <div class="sp-meta">
-                      <div class="sp-title"><span class="g-dot">🌐</span>{tr.title}</div>
+                      <div class="sp-title"><span class="g-dot"><Icon name="globe" size={12} /></span>{tr.title}</div>
                       <div class="sp-sub">{tr.artist} • {formatTime(tr.durationMs)}</div>
                     </div>
                     {#if currentTrack?.id === tr.id && isPlaying}
@@ -242,7 +247,7 @@
         {#if (musicFilter === 'All' || musicFilter === 'Songs') && matchedTracks.length > 0}
           <section class="sp-sec">
             <div class="sp-sec-head">
-              <h3>Songs ({matchedTracks.length})</h3>
+              <h3><span class="sp-ic-badge"><Icon name="music" size={16} /></span> Songs ({matchedTracks.length})</h3>
               {#if musicFilter === 'All' && matchedTracks.length > 8}
                 <button class="sp-see-all" onclick={() => (musicFilter = 'Songs')}>See all</button>
               {/if}
@@ -272,6 +277,7 @@
             </div>
           </section>
         {/if}
+        </div>
 
         <!-- Albums -->
         {#if (musicFilter === 'All' || musicFilter === 'Albums') && matchedAlbums.length > 0}
@@ -415,11 +421,31 @@
 
 <style>
   .sp-wrap {
-    max-width: 1180px;
+    max-width: 1260px;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+  .sp-dual-songs {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 24px;
+    align-items: start;
+  }
+  .sp-dual-songs.two-col {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  @media (max-width: 920px) {
+    .sp-dual-songs.two-col {
+      grid-template-columns: 1fr;
+    }
+  }
+  .sp-ic-badge {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text);
+    opacity: 0.85;
   }
   .sp-spin {
     width: 16px; height: 16px; border: 2px solid var(--music-soft);

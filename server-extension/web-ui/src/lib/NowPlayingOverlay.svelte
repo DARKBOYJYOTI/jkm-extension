@@ -1,6 +1,7 @@
 <script>
   import { formatTime } from './api.js';
   import MediaImage from './MediaImage.svelte';
+  import Icon from './Icon.svelte';
 
   let {
     track,
@@ -107,7 +108,7 @@
       </svg>
     </button>
     <span class="np-source-lbl">
-      {#if track?.isOnline}🌐 Online Mix{:else}JK Music{/if}
+      {#if track?.isOnline}<Icon name="globe" size={14} className="np-ic-inline" /> Online Mix{:else}JK Music{/if}
     </span>
     <button
       class="np-like-btn"
@@ -115,7 +116,7 @@
       onclick={() => onToggleLike?.(track)}
       aria-label="Like song"
     >
-      {liked ? '♥' : '♡'}
+      <Icon name={liked ? 'heart-filled' : 'heart'} size={20} />
     </button>
   </div>
 
@@ -190,7 +191,7 @@
           {#if radioLoading}
             <span class="radio-tag">Loading Radio…</span>
           {:else if track?.isOnline}
-            <span class="radio-tag">🌐 Auto Radio</span>
+            <span class="radio-tag"><Icon name="globe" size={12} /> Auto Radio</span>
           {/if}
           <span class="tabular">{queue.length} tracks</span>
           <button class="mobile-q-close" onclick={closeMobileQueue}>Player ▾</button>
@@ -225,7 +226,7 @@
             </div>
             <div class="un-meta">
               <div class="un-title">
-                {#if item.isOnline}<span class="globe-mini">🌐</span>{/if}
+                {#if item.isOnline}<span class="globe-mini"><Icon name="globe" size={12} /></span>{/if}
                 {item.title}
               </div>
               <div class="un-sub">{item.artist}</div>
@@ -373,6 +374,65 @@
     min-height: 0;
     border-left: 1px solid var(--border, rgba(255, 255, 255, 0.08));
     padding-left: 24px;
+  }
+  :global(html[data-theme='light']) .ytm-np-right {
+    background: rgba(255, 255, 255, 0.84);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    border-radius: 18px;
+    padding: 16px 18px;
+    box-shadow: 0 12px 36px rgba(15, 23, 42, 0.09);
+  }
+  :global(html[data-theme='light']) .ytm-np-right .upnext-header {
+    border-bottom-color: rgba(15, 23, 42, 0.12);
+  }
+  :global(html[data-theme='light']) .ytm-np-right .upnext-tab {
+    color: #0f172a;
+    border-bottom-color: #0f172a;
+  }
+  :global(html[data-theme='light']) .ytm-np-right .upnext-meta,
+  :global(html[data-theme='light']) .ytm-np-right .un-sub,
+  :global(html[data-theme='light']) .ytm-np-right .un-dur,
+  :global(html[data-theme='light']) .ytm-np-right .drag-handle {
+    color: #475569;
+  }
+  :global(html[data-theme='light']) .ytm-np-right .un-title {
+    color: #0f172a;
+  }
+  :global(html[data-theme='light']) .ytm-np-right .upnext-row:hover {
+    background: rgba(15, 23, 42, 0.06);
+  }
+  :global(html[data-theme='light']) .ytm-np-right .upnext-row.active {
+    background: rgba(244, 63, 94, 0.14);
+    border-color: rgba(244, 63, 94, 0.25);
+  }
+  :global(html[data-theme='light']) .ytm-np-right .upnext-row.active .un-title {
+    color: #e11d48;
+  }
+  :global(html[data-theme='light']) .np-source-lbl {
+    color: #1e293b;
+  }
+  :global(html[data-theme='light']) .np-chev,
+  :global(html[data-theme='light']) .np-like-btn {
+    background: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(15, 23, 42, 0.10);
+    color: #0f172a;
+  }
+  :global(html[data-theme='light']) .np-chev:hover,
+  :global(html[data-theme='light']) .np-like-btn:hover {
+    background: rgba(255, 255, 255, 0.96);
+  }
+  .radio-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 99px;
+    background: var(--music-soft, rgba(244, 63, 94, 0.2));
+    color: var(--music, #fda4af);
+    font-weight: 600;
+    font-size: 11px;
   }
   .upnext-header {
     display: flex;

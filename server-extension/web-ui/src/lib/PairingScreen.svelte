@@ -140,12 +140,17 @@
     max-width: 420px;
     padding: 36px 30px 28px;
     border-radius: 28px;
-    background: rgba(17, 19, 27, 0.92);
-    color: #f8fafc;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--bg-elev, rgba(17, 19, 27, 0.92));
+    color: var(--text, #f8fafc);
+    border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.1));
     backdrop-filter: blur(24px);
     text-align: center;
     box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+  }
+  :global(html[data-theme='light']) .pair-card {
+    background: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(15, 23, 42, 0.10);
+    box-shadow: 0 24px 64px rgba(15, 23, 42, 0.12);
   }
   .brand-badge {
     display: inline-flex;
@@ -154,8 +159,8 @@
     width: 64px;
     height: 64px;
     border-radius: 20px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: var(--bg-input, rgba(255, 255, 255, 0.04));
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.09));
     margin-bottom: 16px;
   }
   h1 {
@@ -163,15 +168,16 @@
     font-weight: 700;
     letter-spacing: -0.02em;
     margin-bottom: 8px;
+    color: var(--text, #f8fafc);
   }
   .subtitle {
-    color: #94a3b8;
+    color: var(--text-muted, #94a3b8);
     font-size: 14px;
     line-height: 1.5;
     margin-bottom: 24px;
   }
   .subtitle strong {
-    color: #f8fafc;
+    color: var(--text, #f8fafc);
     font-weight: 600;
   }
   .pass-form {
@@ -184,13 +190,13 @@
     gap: 8px;
     padding: 4px 12px 4px 16px;
     border-radius: 14px;
-    border: 1.5px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.05);
+    border: 1.5px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+    background: var(--bg-input, rgba(255, 255, 255, 0.05));
     margin-bottom: 14px;
   }
   .pass-box:focus-within {
     border-color: #818cf8;
-    background: rgba(99, 102, 241, 0.12);
+    background: rgba(99, 102, 241, 0.10);
   }
   .pass-box input {
     flex: 1;
@@ -198,27 +204,30 @@
     background: transparent;
     border: none;
     outline: none;
-    color: #fff;
+    color: var(--text, #fff);
     font-size: 15px;
+  }
+  .pass-box input::placeholder {
+    color: var(--text-dim, #64748b);
   }
   .eye-btn {
     padding: 6px 10px;
     border-radius: 8px;
     font-size: 12px;
     font-weight: 600;
-    color: #94a3b8;
+    color: var(--text-muted, #94a3b8);
   }
   .eye-btn:hover {
-    color: #fff;
-    background: rgba(255, 255, 255, 0.08);
+    color: var(--text, #fff);
+    background: var(--bg-row-hover, rgba(255, 255, 255, 0.08));
   }
   .err-pill {
     margin-bottom: 14px;
     padding: 9px 14px;
     border-radius: 12px;
-    background: rgba(244, 63, 94, 0.16);
+    background: rgba(244, 63, 94, 0.14);
     border: 1px solid rgba(244, 63, 94, 0.35);
-    color: #fda4af;
+    color: var(--music, #fda4af);
     font-size: 13px;
   }
   .device-row {
@@ -227,8 +236,8 @@
     gap: 10px;
     padding: 10px 14px;
     border-radius: 12px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--bg-input, rgba(255, 255, 255, 0.04));
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
     margin-bottom: 18px;
   }
   .dot {
@@ -243,7 +252,7 @@
     background: transparent;
     border: none;
     outline: none;
-    color: #cbd5e1;
+    color: var(--text, #cbd5e1);
     font-size: 13.5px;
   }
   .pair-btn {
@@ -263,7 +272,7 @@
   .sec-note {
     margin-top: 18px;
     font-size: 11.5px;
-    color: #64748b;
+    color: var(--text-dim, #64748b);
     line-height: 1.5;
   }
   .shake {

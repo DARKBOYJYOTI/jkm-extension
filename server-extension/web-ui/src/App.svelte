@@ -17,6 +17,7 @@
   import ContextMenu from './lib/ContextMenu.svelte';
   import DetailsModal from './lib/DetailsModal.svelte';
   import SearchPage from './lib/SearchPage.svelte';
+  import Icon from './lib/Icon.svelte';
 
   const THEME_KEY = 'jk_web_theme';
   const ANIM_KEY = 'jk_web_animations';
@@ -575,16 +576,16 @@
     e.stopPropagation();
     const isLiked = likedIds.has(String(tr.id));
     const items = [
-      { icon: '▶', label: 'Play Now', action: () => (tr.isOnline ? playOnlineTrackWithRadio(tr) : playFromList([tr], 0, tr.title)) },
-      { icon: '⏭', label: 'Play Next', action: () => playNextInQueue(tr) },
+      { iconName: 'play', label: 'Play Now', action: () => (tr.isOnline ? playOnlineTrackWithRadio(tr) : playFromList([tr], 0, tr.title)) },
+      { iconName: 'queue', label: 'Play Next', action: () => playNextInQueue(tr) },
       { icon: '+', label: 'Add to Queue', action: () => addToQueue(tr) },
-      { icon: isLiked ? '♥' : '♡', label: isLiked ? 'Remove from Liked' : 'Add to Liked', action: () => toggleLike(tr) }
+      { iconName: isLiked ? 'heart-filled' : 'heart', label: isLiked ? 'Remove from Liked' : 'Add to Liked', action: () => toggleLike(tr) }
     ];
     if (!tr.isOnline) {
-      if (tr.artist) items.push({ icon: '👤', label: 'Go to Artist', action: () => goToArtist(tr.artist) });
-      if (tr.album) items.push({ icon: '💿', label: 'Go to Album', action: () => goToAlbum(tr.album) });
+      if (tr.artist) items.push({ iconName: 'user', label: 'Go to Artist', action: () => goToArtist(tr.artist) });
+      if (tr.album) items.push({ iconName: 'disc', label: 'Go to Album', action: () => goToAlbum(tr.album) });
     }
-    items.push({ icon: 'ⓘ', label: 'Details', action: () => showSongDetails(tr) });
+    items.push({ iconName: 'info', label: 'Details', action: () => showSongDetails(tr) });
     ctxMenu = { x: e.clientX, y: e.clientY, title: tr.title, subtitle: tr.artist, artUrl: artSrc(tr.artUrl), items };
   }
 
@@ -593,11 +594,11 @@
     if (idx > 0) items.push({ icon: '↑', label: 'Move Up in Queue', action: () => reorderQueue(idx, idx - 1) });
     if (idx < queue.length - 1) items.push({ icon: '↓', label: 'Move Down in Queue', action: () => reorderQueue(idx, idx + 1) });
     if (!tr.isOnline) {
-      if (tr.artist) items.push({ icon: '👤', label: 'Go to Artist', action: () => goToArtist(tr.artist) });
-      if (tr.album) items.push({ icon: '💿', label: 'Go to Album', action: () => goToAlbum(tr.album) });
+      if (tr.artist) items.push({ iconName: 'user', label: 'Go to Artist', action: () => goToArtist(tr.artist) });
+      if (tr.album) items.push({ iconName: 'disc', label: 'Go to Album', action: () => goToAlbum(tr.album) });
     }
-    items.push({ icon: 'ⓘ', label: 'Details', action: () => showSongDetails(tr) });
-    items.push({ icon: '✕', label: 'Remove from Queue', danger: true, action: () => removeFromQueue(idx) });
+    items.push({ iconName: 'info', label: 'Details', action: () => showSongDetails(tr) });
+    items.push({ iconName: 'close', label: 'Remove from Queue', danger: true, action: () => removeFromQueue(idx) });
     ctxMenu = { x: e.clientX, y: e.clientY, title: tr.title, subtitle: tr.artist, artUrl: artSrc(tr.artUrl), items };
   }
 
@@ -611,9 +612,9 @@
       subtitle: vid.folder,
       artUrl: mediaUrl(vid.thumbUrl),
       items: [
-        { icon: '▶', label: 'Play Video', action: () => openVideo(vid) },
+        { iconName: 'play', label: 'Play Video', action: () => openVideo(vid) },
         { icon: '⧉', label: 'Copy Stream URL', action: () => navigator.clipboard?.writeText(fullStreamUrl(vid.streamUrl)).catch(() => {}) },
-        { icon: 'ⓘ', label: 'Details', action: () => showVideoDetails(vid) }
+        { iconName: 'info', label: 'Details', action: () => showVideoDetails(vid) }
       ]
     };
   }
@@ -623,12 +624,12 @@
     e.stopPropagation();
     const vids = videos.filter((v) => v.folder === folder.name);
     const items = [
-      { icon: '📂', label: 'Open Folder', action: () => (selectedVideoFolder = folder.name) }
+      { iconName: 'folder', label: 'Open Folder', action: () => (selectedVideoFolder = folder.name) }
     ];
     if (vids.length) {
-      items.push({ icon: '▶', label: 'Play First Video', action: () => openVideo(vids[0]) });
+      items.push({ iconName: 'play', label: 'Play First Video', action: () => openVideo(vids[0]) });
     }
-    items.push({ icon: 'ⓘ', label: 'Folder Details', action: () => showVideoFolderDetails(folder) });
+    items.push({ iconName: 'info', label: 'Folder Details', action: () => showVideoFolderDetails(folder) });
     ctxMenu = { x: e.clientX, y: e.clientY, title: folder.name, subtitle: `${folder.videoCount} videos`, artUrl: '', items };
   }
 
@@ -666,9 +667,13 @@
     } catch {}
   }
 
+  let lastWebSessionPushAt = 0;
+  let lastSyncedSessionKey = '';
+
   async function syncSessionToDevice() {
     const active = queue[currentIndex];
     if (!active) return;
+    lastWebSessionPushAt = Date.now();
     const remoteTracks = queue.filter((t) => t.isOnline).slice(0, 80).map(trackSyncPayload);
     try {
       await apiFetch('/api/v1/sync/session', {
@@ -770,16 +775,30 @@
       }));
 
       const restoredQueue = filterByOnlineAccess(s.lastPlayed?.queue || []);
-      if (!sessionRestoredOnce && !currentTrack && restoredQueue.length) {
-        sessionRestoredOnce = true;
-        queue = restoredQueue;
-        currentIndex = Math.max(0, Math.min(s.lastPlayed.index || 0, queue.length - 1));
-        currentSource = s.lastPlayed.source || 'Last Played';
-        const tr = queue[currentIndex];
-        if (tr && audioEl) {
-          duration = (tr.durationMs || 0) / 1000;
-          audioEl.src = mediaUrl(tr.streamUrl);
-          audioEl.volume = muted ? 0 : volume;
+      if (restoredQueue.length) {
+        const remoteUpdatedAt = Number(s.lastPlayed?.updatedAt || 0);
+        const remoteTrackId = String(s.lastPlayed?.trackId || restoredQueue[0]?.id || '');
+        const sessionKey = `${remoteTrackId}_${remoteUpdatedAt}`;
+        const isInitialRestore = !sessionRestoredOnce && !currentTrack;
+        const isNewerFromPhone =
+          remoteUpdatedAt > lastWebSessionPushAt + 1500 &&
+          sessionKey !== lastSyncedSessionKey &&
+          !isPlaying &&
+          String(currentTrack?.id || '') !== remoteTrackId;
+
+        if (isInitialRestore || isNewerFromPhone) {
+          sessionRestoredOnce = true;
+          lastSyncedSessionKey = sessionKey;
+          queue = restoredQueue;
+          currentIndex = Math.max(0, Math.min(s.lastPlayed.index || 0, queue.length - 1));
+          currentSource = s.lastPlayed.source || 'Last Played';
+          const tr = queue[currentIndex];
+          if (tr && audioEl) {
+            duration = (tr.durationMs || 0) / 1000;
+            currentTime = 0;
+            audioEl.src = mediaUrl(tr.streamUrl);
+            audioEl.volume = muted ? 0 : volume;
+          }
         }
       }
     } catch {}
@@ -1113,6 +1132,8 @@
     e.preventDefault();
   }
 
+  let liveSyncTimer = null;
+
   onMount(() => {
     try {
       applyTheme(localStorage.getItem(THEME_KEY) || 'dark');
@@ -1124,12 +1145,18 @@
       applyAnimations(true);
     }
     checkSession();
+    liveSyncTimer = setInterval(() => {
+      if (authenticated && !document.hidden && summary?.musicEnabled) {
+        loadSyncState(true);
+      }
+    }, 5000);
     window.addEventListener('keydown', handleGlobalKey);
     window.addEventListener('contextmenu', handleContextMenu);
   });
 
   onDestroy(() => {
     clearTimeout(searchTimer);
+    if (liveSyncTimer) clearInterval(liveSyncTimer);
     if (barVolTimer) clearTimeout(barVolTimer);
     if (progressRafId) cancelAnimationFrame(progressRafId);
     window.removeEventListener('keydown', handleGlobalKey);
@@ -1414,7 +1441,7 @@
                   {/if}
                   <div>
                     <div class="kicker">
-                      {#if musicCollectionView.isOnline}🌐 {/if}{musicCollectionView.kind || 'PLAYLIST'}
+                      {#if musicCollectionView.isOnline}<Icon name="globe" size={12} /> {/if}{musicCollectionView.kind || 'PLAYLIST'}
                     </div>
                     <h1>{musicCollectionView.title}</h1>
                     <p class="hero-sub">{musicCollectionView.subtitle}</p>
@@ -1459,7 +1486,7 @@
                     <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
                     <div class="tr-meta">
                       <div class="tr-title">
-                        {#if tr.isOnline}<span class="globe-mini">🌐</span>{/if}
+                        {#if tr.isOnline}<span class="globe-mini"><Icon name="globe" size={12} /></span>{/if}
                         {tr.title}
                       </div>
                       <div class="tr-sub">{tr.artist}</div>
@@ -1621,7 +1648,7 @@
                 {#if activeMood}
                   <section class="section first">
                     <div class="sec-head">
-                      <h2><span class="globe-badge">🌐</span> {activeMood.title} Mix</h2>
+                      <h2><span class="globe-badge"><Icon name="globe" size={17} /></span> {activeMood.title} Mix</h2>
                       {#if moodTracks.length}
                         <div class="action-row">
                           <button class="primary-btn music-bg" onclick={() => playFromList(moodTracks, 0, activeMood.title)}>▶ Play All</button>
@@ -1647,7 +1674,7 @@
                           >
                             <div class="tr-thumb"><MediaImage src={artSrc(tr.artUrl)} alt="" /></div>
                             <div class="tr-meta">
-                              <div class="tr-title"><span class="globe-mini">🌐</span>{tr.title}</div>
+                              <div class="tr-title"><span class="globe-mini"><Icon name="globe" size={12} /></span>{tr.title}</div>
                               <div class="tr-sub">{tr.artist}</div>
                             </div>
                             {#if currentTrack?.id === tr.id && isPlaying}
@@ -1697,7 +1724,7 @@
                               <div class="tr-meta">
                                 <div class="tr-title">{tr.title}</div>
                                 <div class="tr-sub">
-                                  {#if tr.isOnline}<span class="globe-mini">🌐</span>{/if}{tr.artist}
+                                  {#if tr.isOnline}<span class="globe-mini"><Icon name="globe" size={12} /></span>{/if}{tr.artist}
                                 </div>
                               </div>
                               {#if currentTrack?.id === tr.id && isPlaying}
@@ -1716,28 +1743,28 @@
                     <div class="sec-head"><h2>Library</h2></div>
                     <div class="lib-card-row">
                       <button class="quick-pl-card lib-alb-grad" onclick={() => (musicBrowseAll = 'albums')}>
-                        <span class="qpl-icon">💿</span>
+                        <span class="qpl-icon"><Icon name="disc" size={20} /></span>
                         <div>
                           <div class="qpl-title">All Albums</div>
                           <div class="qpl-sub tabular">{albums.length} albums</div>
                         </div>
                       </button>
                       <button class="quick-pl-card lib-art-grad" onclick={() => (musicBrowseAll = 'artists')}>
-                        <span class="qpl-icon">👤</span>
+                        <span class="qpl-icon"><Icon name="user" size={20} /></span>
                         <div>
                           <div class="qpl-title">All Artists</div>
                           <div class="qpl-sub tabular">{artists.length} artists</div>
                         </div>
                       </button>
                       <button class="quick-pl-card lib-pl-grad" onclick={() => (musicBrowseAll = 'playlists')}>
-                        <span class="qpl-icon">♫</span>
+                        <span class="qpl-icon"><Icon name="playlist" size={20} /></span>
                         <div>
                           <div class="qpl-title">All Playlists</div>
                           <div class="qpl-sub tabular">{devicePlaylists.length} playlists</div>
                         </div>
                       </button>
                       <button class="quick-pl-card lib-fld-grad" onclick={() => (musicBrowseAll = 'folders')}>
-                        <span class="qpl-icon">📁</span>
+                        <span class="qpl-icon"><Icon name="folder" size={20} /></span>
                         <div>
                           <div class="qpl-title">Music Folders</div>
                           <div class="qpl-sub tabular">{musicFolders.length} folders</div>
@@ -1754,7 +1781,7 @@
                         class="quick-pl-card liked-grad"
                         onclick={() => openLocalCollection('Liked Music', `${likedTracks.length} songs`, likedTracks, '', 'QUICK PLAYLIST', false)}
                       >
-                        <span class="qpl-icon">♥</span>
+                        <span class="qpl-icon"><Icon name="heart-filled" size={19} /></span>
                         <div>
                           <div class="qpl-title">Liked Music</div>
                           <div class="qpl-sub tabular">{likedTracks.length} songs</div>
@@ -1774,7 +1801,7 @@
                         class="quick-pl-card added-grad"
                         onclick={() => openLocalCollection('Last Added', `${(lastAdded.length ? lastAdded : tracks.slice(0, 60)).length} songs`, lastAdded.length ? lastAdded : tracks.slice(0, 60), '', 'QUICK PLAYLIST', false)}
                       >
-                        <span class="qpl-icon">✦</span>
+                        <span class="qpl-icon"><Icon name="sparkle" size={19} /></span>
                         <div>
                           <div class="qpl-title">Last Added</div>
                           <div class="qpl-sub tabular">{(lastAdded.length ? lastAdded : tracks.slice(0, 60)).length} songs</div>
@@ -1784,7 +1811,7 @@
                         class="quick-pl-card most-grad"
                         onclick={() => openLocalCollection('Most Played', `${mostPlayed.length} songs`, mostPlayed, '', 'QUICK PLAYLIST', false)}
                       >
-                        <span class="qpl-icon">★</span>
+                        <span class="qpl-icon"><Icon name="star" size={19} /></span>
                         <div>
                           <div class="qpl-title">Most Played</div>
                           <div class="qpl-sub tabular">{mostPlayed.length} songs</div>
@@ -1794,7 +1821,7 @@
                         class="quick-pl-card all-grad"
                         onclick={() => openLocalCollection('All Songs', `${tracks.length} songs`, tracks, '', 'LIBRARY', false)}
                       >
-                        <span class="qpl-icon">♪</span>
+                        <span class="qpl-icon"><Icon name="music" size={19} /></span>
                         <div>
                           <div class="qpl-title">All Songs</div>
                           <div class="qpl-sub tabular">{tracks.length} songs</div>
@@ -1803,11 +1830,11 @@
                     </div>
                   </section>
 
-                  <!-- 5. New Releases (🌐 Online Albums — Exact Full Responsive Grid!) -->
+                  <!-- 5. New Releases (Online Albums — Exact Full Responsive Grid!) -->
                   {#if onlineAvailable && (homeNewReleases.length || loadingOnlineHome)}
                     <section class="section">
                       <div class="sec-head">
-                        <h2><span class="globe-badge">🌐</span> New Releases</h2>
+                        <h2><span class="globe-badge"><Icon name="globe" size={17} /></span> New Releases</h2>
                       </div>
                       {#if loadingOnlineHome && !homeNewReleases.length}
                         <div class="music-grid">
@@ -1819,7 +1846,7 @@
                             <button class="music-card" onclick={() => openOnlineAlbum(alb)}>
                               <div class="art-wrap">
                                 <MediaImage src={alb.artworkUrl} alt={alb.title} />
-                                <span class="globe-corner">🌐</span>
+                                <span class="globe-corner"><Icon name="globe" size={12} /></span>
                                 <div class="play-fab music-bg">▶</div>
                               </div>
                               <div class="card-title">{alb.title}</div>
@@ -1831,11 +1858,11 @@
                     </section>
                   {/if}
 
-                  <!-- 6. Trending Now (🌐 Online Trending — Exact Full Responsive Grid!) -->
+                  <!-- 6. Trending Now (Online Trending — Exact Full Responsive Grid!) -->
                   {#if onlineAvailable && (homeTrending.length || loadingOnlineHome)}
                     <section class="section">
                       <div class="sec-head">
-                        <h2><span class="globe-badge">🌐</span> Trending Now</h2>
+                        <h2><span class="globe-badge"><Icon name="globe" size={17} /></span> Trending Now</h2>
                         {#if onlineTrending.length}
                           <div class="action-row">
                             <button class="ghost-btn" onclick={() => playFromList(onlineTrending, 0, 'Trending Now')}>▶ Play All</button>
@@ -1858,7 +1885,7 @@
                             >
                               <div class="art-wrap">
                                 <MediaImage src={artSrc(tr.artUrl)} alt={tr.title} />
-                                <span class="globe-corner">🌐</span>
+                                <span class="globe-corner"><Icon name="globe" size={12} /></span>
                                 <div class="play-fab music-bg">▶</div>
                               </div>
                               <div class="card-title">{tr.title}</div>
@@ -2389,7 +2416,7 @@
           <div class="pb-art"><MediaImage src={artSrc(currentTrack.artUrl)} alt="" /></div>
           <div class="pb-info">
             <div class="pb-title">
-              {#if currentTrack.isOnline}<span class="globe-mini">🌐</span>{/if}
+              {#if currentTrack.isOnline}<span class="globe-mini"><Icon name="globe" size={12} /></span>{/if}
               {currentTrack.title}
             </div>
             <div class="pb-artist">
@@ -2951,10 +2978,17 @@
     display: inline-flex; align-items: center; justify-content: center;
   }
   .play-circle {
-    width: 46px; height: 46px; border-radius: 50%; background: rgba(255, 255, 255, 0.12); color: var(--text);
-    display: inline-flex; align-items: center; justify-content: center; transition: background-color 0.14s ease;
+    width: 46px; height: 46px; border-radius: 50%; background: rgba(255, 255, 255, 0.14); color: var(--text);
+    border: 1px solid var(--border);
+    display: inline-flex; align-items: center; justify-content: center; transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
   }
-  .play-circle:hover { background: var(--music); color: #fff; }
+  :global(html[data-theme='light']) .play-circle {
+    background: #111216;
+    color: #ffffff;
+    border-color: #111216;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18);
+  }
+  .play-circle:hover { background: var(--music); color: #fff; border-color: var(--music); }
   .mobile-only-play { display: none; width: 40px; height: 40px; background: var(--music); color: #fff; }
 
   .mobile-nav { display: none; }

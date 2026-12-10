@@ -29,7 +29,8 @@ object PlayerSyncBridge {
         val playlistIds: List<Long>,
         val index: Int,
         val source: String,
-        val remoteTracks: Map<Long, JSONObject>
+        val remoteTracks: Map<Long, JSONObject>,
+        val updatedAt: Long = 0L
     )
 
     data class PlayerSyncState(
@@ -151,7 +152,8 @@ object PlayerSyncBridge {
                         playlistIds = pIds,
                         index = s.optInt("index", 0),
                         source = s.optString("source", "All Songs"),
-                        remoteTracks = remMap
+                        remoteTracks = remMap,
+                        updatedAt = s.optLong("updatedAt", 0L)
                     )
                 }
             }

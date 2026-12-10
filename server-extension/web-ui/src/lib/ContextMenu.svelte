@@ -1,6 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
   import MediaImage from './MediaImage.svelte';
+  import Icon from './Icon.svelte';
 
   let {
     x = 0,
@@ -73,7 +74,13 @@
             onClose?.();
           }}
         >
-          <span class="cm-ic">{item.icon || '•'}</span>
+          <span class="cm-ic">
+            {#if item.iconName}
+              <Icon name={item.iconName} size={15} />
+            {:else}
+              {item.icon || '•'}
+            {/if}
+          </span>
           <span>{item.label}</span>
         </button>
       {/each}

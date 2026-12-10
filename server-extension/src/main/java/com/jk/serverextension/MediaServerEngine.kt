@@ -616,6 +616,7 @@ class MediaServerEngine(private val context: Context) {
                                 put("trackId", s.trackId)
                                 put("index", s.index.coerceIn(0, (qArr.length() - 1).coerceAtLeast(0)))
                                 put("source", s.source)
+                                put("updatedAt", s.updatedAt)
                                 put("queue", qArr)
                             }
                         }
