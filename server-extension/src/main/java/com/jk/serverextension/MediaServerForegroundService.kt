@@ -18,7 +18,9 @@ class MediaServerForegroundService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "jk_media_server_channel"
+        private const val SECURITY_CHANNEL_ID = "jk_media_server_security_channel"
         private const val NOTIFICATION_ID = 4108
+        private const val SECURITY_NOTIFICATION_ID = 4109
         const val ACTION_START = "com.jk.serverextension.ACTION_START"
         const val ACTION_STOP = "com.jk.serverextension.ACTION_STOP"
         const val ACTION_REFRESH_NOTIFICATION = "com.jk.serverextension.ACTION_REFRESH"
@@ -62,6 +64,7 @@ class MediaServerForegroundService : Service() {
         }
 
         fun startServer(context: Context) {
+            ServerSecurityManager.resetThreatCounters()
             val intent = Intent(context, MediaServerForegroundService::class.java).apply {
                 action = ACTION_START
             }
@@ -87,7 +90,6 @@ class MediaServerForegroundService : Service() {
             try {
                 val nm = context.getSystemService(NotificationManager::class.java)
                 nm?.cancel(NOTIFICATION_ID)
-                nm?.cancelAll()
             } catch (_: Throwable) {
             }
             try {
@@ -96,6 +98,72 @@ class MediaServerForegroundService : Service() {
                 }
                 context.stopService(stopIntent)
             } catch (_: Throwable) {
+            }
+        }
+
+        fun notifySecurityWarning(context: Context, clientIp: String) {
+            try {
+                val appCtx = context.applicationContext
+                ensureSecurityChannel(appCtx)
+                val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+                val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Notification.Builder(appCtx, SECURITY_CHANNEL_ID)
+                } else {
+                    @Suppress("DEPRECATION")
+                    Notification.Builder(appCtx)
+                }
+                val ipLabel = clientIp.ifBlank { "a device on your network" }
+                val msg = "Blocked repeated login attempts from $ipLabel. Your server is still protected; if this continues, Media Server will pause automatically."
+                val notif = builder
+                    .setSmallIcon(R.drawable.ic_extension_foreground)
+                    .setContentTitle("Unusual login activity on Media Server")
+                    .setContentText("Blocked repeated attempts from $ipLabel")
+                    .setStyle(Notification.BigTextStyle().bigText(msg))
+                    .setAutoCancel(true)
+                    .build()
+                nm.notify(SECURITY_NOTIFICATION_ID, notif)
+            } catch (_: Throwable) {
+            }
+        }
+
+        fun stopServerForSecurity(context: Context, clientIp: String) {
+            val appCtx = context.applicationContext
+            stopServer(appCtx)
+            try {
+                ensureSecurityChannel(appCtx)
+                val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+                val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Notification.Builder(appCtx, SECURITY_CHANNEL_ID)
+                } else {
+                    @Suppress("DEPRECATION")
+                    Notification.Builder(appCtx)
+                }
+                val ipLabel = clientIp.ifBlank { "a device on your network" }
+                val msg = "Repeated unauthorized attempts continued from $ipLabel, so Media Server was paused automatically for safety. You can turn it back on anytime in Settings."
+                val notif = builder
+                    .setSmallIcon(R.drawable.ic_extension_foreground)
+                    .setContentTitle("Media Server paused for safety")
+                    .setContentText("Auto-paused due to repeated attempts from $ipLabel")
+                    .setStyle(Notification.BigTextStyle().bigText(msg))
+                    .setAutoCancel(true)
+                    .build()
+                nm.notify(SECURITY_NOTIFICATION_ID, notif)
+            } catch (_: Throwable) {
+            }
+        }
+
+        private fun ensureSecurityChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                val channel = NotificationChannel(
+                    SECURITY_CHANNEL_ID,
+                    "Media Server Security",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Alerts when repeated unauthorized login attempts are blocked."
+                    setShowBadge(true)
+                }
+                nm.createNotificationChannel(channel)
             }
         }
 
@@ -239,7 +307,6 @@ class MediaServerForegroundService : Service() {
         try {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.cancel(NOTIFICATION_ID)
-            nm?.cancelAll()
         } catch (_: Throwable) {
         }
         stopSelf()
@@ -254,7 +321,6 @@ class MediaServerForegroundService : Service() {
         try {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.cancel(NOTIFICATION_ID)
-            nm?.cancelAll()
         } catch (_: Throwable) {
         }
         super.onDestroy()

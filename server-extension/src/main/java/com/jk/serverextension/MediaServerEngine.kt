@@ -88,24 +88,24 @@ class MediaServerEngine(private val context: Context) {
         activePort = port.coerceIn(1024, 65535)
         val instance = embeddedServer(CIO, host = "0.0.0.0", port = activePort) {
             install(AutoHeadResponse)
-            install(CORS) {
-                anyHost()
-                allowMethod(HttpMethod.Get)
-                allowMethod(HttpMethod.Post)
-                allowMethod(HttpMethod.Options)
-                allowHeader(HttpHeaders.Authorization)
-                allowHeader(HttpHeaders.ContentType)
-                allowHeader(HttpHeaders.Range)
-                exposeHeader(HttpHeaders.ContentRange)
-                exposeHeader(HttpHeaders.AcceptRanges)
-                exposeHeader(HttpHeaders.ContentLength)
-                allowCredentials = true
-            }
 
             routing {
                 // --- Public Health Endpoint ---
                 get("/api/v1/health") {
                     applySecurityHeaders(call)
+                    val clientIp = call.request.origin.remoteAddress
+                    val flood = ServerSecurityManager.checkUnauthenticatedFlood(context, clientIp)
+                    if (flood.blocked) {
+                        call.response.header(HttpHeaders.RetryAfter, flood.retryAfterSeconds.toString())
+                        call.respondJson(
+                            JSONObject().apply {
+                                put("ok", false)
+                                put("error", "Too many requests. Please wait ${flood.retryAfterSeconds}s.")
+                            },
+                            HttpStatusCode.TooManyRequests
+                        )
+                        return@get
+                    }
                     val json = JSONObject().apply {
                         put("ok", true)
                         put("name", "JK Media Server")
@@ -120,28 +120,47 @@ class MediaServerEngine(private val context: Context) {
                     call.respondJson(json)
                 }
 
-                // --- Password Authentication (Bearer Token + HttpOnly Cookie) ---
+                // --- Password Authentication (Bearer Token + HttpOnly SameSite=Strict Cookie) ---
                 post("/api/v1/auth/pair") {
                     applySecurityHeaders(call)
+                    val clientIp = call.request.origin.remoteAddress
+                    val flood = ServerSecurityManager.checkUnauthenticatedFlood(context, clientIp)
+                    if (flood.blocked) {
+                        call.response.header(HttpHeaders.RetryAfter, flood.retryAfterSeconds.toString())
+                        call.respondJson(
+                            JSONObject().apply {
+                                put("ok", false)
+                                put("error", "Too many requests. Try again in ${flood.retryAfterSeconds}s.")
+                                put("retryAfter", flood.retryAfterSeconds)
+                            },
+                            HttpStatusCode.TooManyRequests
+                        )
+                        return@post
+                    }
                     val bodyText = try { call.receiveText() } catch (_: Throwable) { "{}" }
                     val req = try { JSONObject(bodyText) } catch (_: Throwable) { JSONObject() }
                     val password = req.optString("password", "").trim()
                     val deviceName = req.optString("deviceName", "Web Browser").trim()
-                    val clientIp = call.request.origin.remoteAddress
 
                     when (val res = ServerSecurityManager.pairWithPassword(context, password, deviceName, clientIp)) {
                         is ServerSecurityManager.PairResult.RateLimited -> {
                             call.response.header(HttpHeaders.RetryAfter, res.retryAfterSeconds.toString())
+                            val msg = if (res.serverPaused) {
+                                "Server paused due to repeated failed attempts."
+                            } else {
+                                "Too many failed attempts. Try again in ${res.retryAfterSeconds}s."
+                            }
                             call.respondJson(
                                 JSONObject().apply {
                                     put("ok", false)
-                                    put("error", "Too many failed attempts. Try again in ${res.retryAfterSeconds}s.")
+                                    put("error", msg)
                                     put("retryAfter", res.retryAfterSeconds)
                                 },
                                 HttpStatusCode.TooManyRequests
                             )
                         }
                         is ServerSecurityManager.PairResult.InvalidPassword -> {
+                            kotlinx.coroutines.delay(350L)
                             call.respondJson(
                                 JSONObject().apply {
                                     put("ok", false)
@@ -157,7 +176,7 @@ class MediaServerEngine(private val context: Context) {
                                     value = res.device.token,
                                     httpOnly = true,
                                     path = "/",
-                                    extensions = mapOf("SameSite" to "Lax")
+                                    extensions = mapOf("SameSite" to "Strict")
                                 )
                             )
                             call.respondJson(
@@ -683,7 +702,7 @@ class MediaServerEngine(private val context: Context) {
                     if (bytes == null) {
                         call.respondText("Not Found", status = HttpStatusCode.NotFound)
                     } else {
-                        call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+                        call.response.header(HttpHeaders.CacheControl, "private, no-store")
                         call.respondBytes(bytes, ContentType.Image.JPEG)
                     }
                 }
@@ -696,7 +715,7 @@ class MediaServerEngine(private val context: Context) {
                     if (bytes == null) {
                         call.respondText("Not Found", status = HttpStatusCode.NotFound)
                     } else {
-                        call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+                        call.response.header(HttpHeaders.CacheControl, "private, no-store")
                         call.respondBytes(bytes, ContentType.Image.JPEG)
                     }
                 }
@@ -714,7 +733,7 @@ class MediaServerEngine(private val context: Context) {
                     if (bytes == null) {
                         call.respondText("Not Found", status = HttpStatusCode.NotFound)
                     } else {
-                        call.response.header(HttpHeaders.CacheControl, "private, max-age=604800")
+                        call.response.header(HttpHeaders.CacheControl, "private, no-store")
                         call.respondBytes(bytes, ContentType.Image.JPEG)
                     }
                 }
@@ -886,7 +905,7 @@ class MediaServerEngine(private val context: Context) {
 
                 get("/api/v1/stream/video/{id}") {
                     applySecurityHeaders(call)
-                    requireAuth(call) ?: return@get
+                    requireAuth(call, allowQueryToken = true) ?: return@get
                     if (!ServerConfig.isVideoEnabled(context)) {
                         call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
                         return@get
@@ -939,20 +958,38 @@ class MediaServerEngine(private val context: Context) {
         call.response.header("Referrer-Policy", "no-referrer")
     }
 
-    private fun extractToken(call: ApplicationCall): String? {
+    private fun extractToken(call: ApplicationCall, allowQueryToken: Boolean = false): String? {
         val authHeader = call.request.headers[HttpHeaders.Authorization]
         if (!authHeader.isNullOrBlank() && authHeader.startsWith("Bearer ", ignoreCase = true)) {
             return authHeader.substring(7).trim()
         }
         call.request.cookies[SESSION_COOKIE]?.takeIf { it.isNotBlank() }?.let { return it }
-        call.request.queryParameters["token"]?.takeIf { it.isNotBlank() }?.let { return it }
+        if (allowQueryToken) {
+            call.request.queryParameters["token"]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
         return null
     }
 
-    private suspend fun requireAuth(call: ApplicationCall): ServerSecurityManager.PairedDevice? {
-        val token = extractToken(call)
+    private suspend fun requireAuth(
+        call: ApplicationCall,
+        allowQueryToken: Boolean = false
+    ): ServerSecurityManager.PairedDevice? {
+        val token = extractToken(call, allowQueryToken = allowQueryToken)
         val device = ServerSecurityManager.validateToken(token)
         if (device == null) {
+            val clientIp = call.request.origin.remoteAddress
+            val flood = ServerSecurityManager.checkUnauthenticatedFlood(context, clientIp)
+            if (flood.blocked) {
+                call.response.header(HttpHeaders.RetryAfter, flood.retryAfterSeconds.toString())
+                call.respondJson(
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("error", "Too many unauthorized requests. Try again in ${flood.retryAfterSeconds}s.")
+                    },
+                    HttpStatusCode.TooManyRequests
+                )
+                return null
+            }
             call.respondJson(
                 JSONObject().apply {
                     put("ok", false)

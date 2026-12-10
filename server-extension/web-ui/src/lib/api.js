@@ -83,14 +83,18 @@ export async function apiFetch(path, options = {}) {
 }
 
 export function mediaUrl(path) {
-  const token = getStoredToken();
-  if (!token) return path;
-  const sep = path.includes('?') ? '&' : '?';
-  return `${path}${sep}token=${encodeURIComponent(token)}`;
+  // Rely on the HttpOnly SameSite=Strict session cookie (jkm_session) instead of
+  // leaking the session token in image/media query URLs. That ensures copying an
+  // album-art URL into an unauthenticated/Incognito tab always returns 401.
+  return path;
 }
 
 export function fullStreamUrl(path) {
-  return `${window.location.origin}${mediaUrl(path)}`;
+  // Explicit "Copy Stream URL for VLC / MPV" attaches the token only for external players.
+  const token = getStoredToken();
+  if (!token) return `${window.location.origin}${path}`;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${window.location.origin}${path}${sep}token=${encodeURIComponent(token)}`;
 }
 
 export function formatTime(msOrSec, isSeconds = false) {
