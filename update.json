@@ -1,6 +1,6 @@
 {
-  "version": "1.2.3",
-  "versionCode": 6,
-  "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/download/v1.2.3/jkm-extension-v1.2.3.apk",
-  "changelog": "Added Online Albums, Mood chips, Trending tracks, Shorts/Live YouTube URL support, and title/artist metadata on resolve."
+  "version": "1.2.4",
+  "versionCode": 7,
+  "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/download/v1.2.4/jkm-extension-v1.2.4.apk",
+  "changelog": "IPv4-first Cloudflare DNS-over-HTTPS (DoH) resolver and cellular-safe timeouts for reliable 5G playback."
 }

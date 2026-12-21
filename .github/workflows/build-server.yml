@@ -93,6 +93,6 @@ jobs:
             gh release upload "$TAG" dist-server/*.apk --clobber
           else
             gh release create "$TAG" dist-server/*.apk \
-              --title "JK Extensions ${TAG}" \
+              --title "JK Media Server ${TAG}" \
               --generate-notes
           fi

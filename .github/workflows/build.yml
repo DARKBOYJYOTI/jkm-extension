@@ -86,6 +86,6 @@ jobs:
             gh release upload "$TAG" "$RELEASE_APK" --clobber
           else
             gh release create "$TAG" "$RELEASE_APK" \
-              --title "JK Extensions ${TAG}" \
+              --title "JKM Online Music ${TAG}" \
               --generate-notes
           fi

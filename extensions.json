@@ -9,11 +9,11 @@
       "authority": "com.jk.jkmextension.provider",
       "type": "music",
       "targets": ["music"],
-      "version": "1.2.3",
-      "versionCode": 6,
-      "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/download/v1.2.3/jkm-extension-v1.2.3.apk",
-      "releasePageUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/tag/v1.2.3",
-      "changelog": "Added Online Albums, Mood chips, Trending tracks, Shorts/Live YouTube URL support, and title/artist metadata on resolve."
+      "version": "1.2.4",
+      "versionCode": 7,
+      "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/download/v1.2.4/jkm-extension-v1.2.4.apk",
+      "releasePageUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/tag/v1.2.4",
+      "changelog": "IPv4-first Cloudflare DNS-over-HTTPS (DoH) resolver and cellular-safe timeouts for reliable 5G playback."
     },
     {
       "id": "jk-media-server",
@@ -25,10 +25,10 @@
       "targets": ["music", "video"],
       "version": "1.0.0",
       "versionCode": 1,
-      "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/latest",
-      "releasePageUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases",
+      "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/tag/server-v1.0.0",
+      "releasePageUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/tag/server-v1.0.0",
       "assetPrefix": "jk-server-extension",
-      "changelog": "Unified Music & Videos Web UI, live audio remuxing for MKV/AC3/EAC3/DTS, mDNS (.local), two-way sync, and light/dark themes."
+      "changelog": "Initial release: Unified Music & Videos Web UI, live fMP4 audio remuxing (MKV/AC3/EAC3/DTS), WebVTT subtitles, mDNS (.local), two-way playback & progress sync, and light/dark themes."
     }
   ]
 }
