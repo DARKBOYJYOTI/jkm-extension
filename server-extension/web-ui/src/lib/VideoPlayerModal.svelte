@@ -2,7 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { apiFetch, formatTime, fullStreamUrl, mediaUrl, resolutionBadge } from './api.js';
 
-  let { video, onClose } = $props();
+  let { video, onClose, onProgress } = $props();
 
   let videoEl;
   let containerEl;
@@ -10,6 +10,8 @@
   let isPlaying = $state(true);
   let currentTime = $state(0);
   let duration = $state(0);
+  let lastSavedPosMs = -1;
+  let lastSaveAtMs = 0;
   let volume = $state(1);
   let muted = $state(false);
   let speed = $state(1);
@@ -71,9 +73,37 @@
     audioTracks.find((a) => a.index === activeAudioTrackIndex) || null
   );
 
+  function pushVideoProgress(force = false, overridePosMs = null) {
+    if (!video?.id) return;
+    const durMs = Math.round((totalDuration || 0) * 1000) || Number(video.durationMs || 0);
+    let posMs = overridePosMs != null ? Math.max(0, Math.round(overridePosMs)) : Math.max(0, Math.round((currentTime || 0) * 1000));
+    if (durMs > 0 && posMs >= durMs - 5000) {
+      posMs = 0;
+    }
+    const now = Date.now();
+    if (!force) {
+      if (now - lastSaveAtMs < 5000) return;
+      if (Math.abs(posMs - lastSavedPosMs) < 1500) return;
+    } else if (posMs === lastSavedPosMs && overridePosMs == null) {
+      return;
+    }
+    lastSaveAtMs = now;
+    lastSavedPosMs = posMs;
+    onProgress?.(video.id, posMs);
+    apiFetch('/api/v1/sync/video-progress', {
+      method: 'POST',
+      body: JSON.stringify({
+        videoId: Number(video.id),
+        positionMs: posMs,
+        durationMs: durMs
+      })
+    }).catch(() => {});
+  }
+
   function triggerClose() {
     if (closing) return;
     closing = true;
+    pushVideoProgress(true);
     try {
       videoEl?.pause();
     } catch {}
@@ -396,6 +426,15 @@
     scheduleHideHud();
     updateVideoMediaSession();
 
+    const savedMs = Number(video?.resumePositionMs || 0);
+    const totalMs = Number(video?.durationMs || 0);
+    const initialResumeSec =
+      savedMs > 2000 && (totalMs <= 0 || savedMs < totalMs - 5000) ? savedMs / 1000 : 0;
+    if (initialResumeSec > 0) {
+      currentTime = initialResumeSec;
+      lastSavedPosMs = Math.round(savedMs);
+    }
+
     try {
       const info = await apiFetch(`/api/v1/videos/${video.id}/tracks`);
       audioTracks = info.audioTracks || [];
@@ -410,17 +449,25 @@
         const primary = audioTracks[0];
         activeAudioTrackIndex = primary.index;
         if (!primary.browserSupported) {
-          switchToRemux(primary.index, 0);
+          switchToRemux(primary.index, initialResumeSec);
+        } else if (initialResumeSec > 0) {
+          pendingDirectSeek = initialResumeSec;
         }
+      } else if (initialResumeSec > 0) {
+        pendingDirectSeek = initialResumeSec;
       }
     } catch {
       // Fallback to direct stream
+      if (initialResumeSec > 0) {
+        pendingDirectSeek = initialResumeSec;
+      }
     } finally {
       tracksReady = true;
     }
   });
 
   onDestroy(() => {
+    pushVideoProgress(true);
     clearHideTimer();
     clearBufferDebounce();
     if (remuxSeekTimer) clearTimeout(remuxSeekTimer);
@@ -461,6 +508,14 @@
       isPlaying = false;
       clearBufferDebounce();
       updateVideoMediaSession();
+      pushVideoProgress(true);
+      showHud = true;
+      clearHideTimer();
+    }}
+    onended={() => {
+      isPlaying = false;
+      clearBufferDebounce();
+      pushVideoProgress(true, 0);
       showHud = true;
       clearHideTimer();
     }}
@@ -497,6 +552,9 @@
         currentTime = isRemuxMode
           ? remuxBaseTime + (videoEl?.currentTime || 0)
           : (videoEl?.currentTime || 0);
+        if (currentTime > 1) {
+          pushVideoProgress(false);
+        }
       }
     }}
     onerror={() => {

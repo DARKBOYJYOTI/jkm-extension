@@ -778,6 +778,21 @@
         tracks: filterByOnlineAccess(pl.tracks || [])
       }));
 
+      if (s.videoProgress && typeof s.videoProgress === 'object' && videos.length) {
+        const vp = s.videoProgress;
+        let changed = false;
+        const nextVideos = videos.map((v) => {
+          if (activeVideo && String(activeVideo.id) === String(v.id)) return v;
+          const pos = Number(vp[String(v.id)] || 0);
+          if ((v.resumePositionMs || 0) !== pos) {
+            changed = true;
+            return { ...v, resumePositionMs: pos };
+          }
+          return v;
+        });
+        if (changed) videos = nextVideos;
+      }
+
       const restoredQueue = filterByOnlineAccess(s.lastPlayed?.queue || []);
       if (restoredQueue.length) {
         const remoteUpdatedAt = Number(s.lastPlayed?.updatedAt || 0);
@@ -1097,6 +1112,21 @@
   function closeVideo() {
     activeVideo = null;
     if (currentTrack) updateMediaSession(currentTrack);
+  }
+
+  function videoProgressPct(vid) {
+    const pos = Number(vid?.resumePositionMs || 0);
+    const dur = Number(vid?.durationMs || 0);
+    if (pos <= 0 || dur <= 0) return 0;
+    return Math.min(100, Math.max(2, (pos / dur) * 100));
+  }
+
+  function updateLocalVideoProgress(videoId, posMs) {
+    const idStr = String(videoId);
+    const cleanPos = Math.max(0, Math.floor(Number(posMs) || 0));
+    videos = videos.map((v) =>
+      String(v.id) === idStr ? { ...v, resumePositionMs: cleanPos } : v
+    );
   }
 
   async function logout() {
@@ -1746,6 +1776,16 @@
                   <section class="section">
                     <div class="sec-head"><h2>Library</h2></div>
                     <div class="lib-card-row">
+                      <button
+                        class="quick-pl-card all-grad"
+                        onclick={() => openLocalCollection('All Songs', `${tracks.length} songs`, tracks, '', 'LIBRARY', false)}
+                      >
+                        <span class="qpl-icon"><Icon name="music" size={19} /></span>
+                        <div>
+                          <div class="qpl-title">All Songs</div>
+                          <div class="qpl-sub tabular">{tracks.length} songs</div>
+                        </div>
+                      </button>
                       <button class="quick-pl-card lib-alb-grad" onclick={() => (musicBrowseAll = 'albums')}>
                         <span class="qpl-icon"><Icon name="disc" size={20} /></span>
                         <div>
@@ -1819,16 +1859,6 @@
                         <div>
                           <div class="qpl-title">Most Played</div>
                           <div class="qpl-sub tabular">{mostPlayed.length} songs</div>
-                        </div>
-                      </button>
-                      <button
-                        class="quick-pl-card all-grad"
-                        onclick={() => openLocalCollection('All Songs', `${tracks.length} songs`, tracks, '', 'LIBRARY', false)}
-                      >
-                        <span class="qpl-icon"><Icon name="music" size={19} /></span>
-                        <div>
-                          <div class="qpl-title">All Songs</div>
-                          <div class="qpl-sub tabular">{tracks.length} songs</div>
                         </div>
                       </button>
                     </div>
@@ -2131,6 +2161,11 @@
                         {#if resolutionBadge(vid.width, vid.height)}
                           <span class="res-pill">{resolutionBadge(vid.width, vid.height)}</span>
                         {/if}
+                        {#if videoProgressPct(vid) > 0}
+                          <div class="vid-progress-track">
+                            <div class="vid-progress-fill" style="width: {videoProgressPct(vid)}%"></div>
+                          </div>
+                        {/if}
                       </div>
                       <div class="vid-info">
                         <div class="card-title">{vid.title}</div>
@@ -2190,6 +2225,11 @@
                         <span class="res-pill">{resolutionBadge(vid.width, vid.height)}</span>
                       {/if}
                       {#if vid.hasSubtitle}<span class="cc-pill">CC</span>{/if}
+                      {#if videoProgressPct(vid) > 0}
+                        <div class="vid-progress-track">
+                          <div class="vid-progress-fill" style="width: {videoProgressPct(vid)}%"></div>
+                        </div>
+                      {/if}
                     </div>
                     <div class="vid-info">
                       <div class="card-title">{vid.title}</div>
@@ -2575,7 +2615,7 @@
 
     <!-- Cinema Video Player Modal -->
     {#if activeVideo}
-      <VideoPlayerModal video={activeVideo} onClose={closeVideo} />
+      <VideoPlayerModal video={activeVideo} onClose={closeVideo} onProgress={updateLocalVideoProgress} />
     {/if}
   </div>
 {/if}
@@ -2877,6 +2917,14 @@
     transform: translate(-50%, -50%) scale(1.08);
   }
   .dur-pill { position: absolute; right: 8px; bottom: 8px; z-index: 3; padding: 3px 7px; border-radius: 7px; background: rgba(0, 0, 0, 0.8); color: #fff; font-size: 11.5px; font-weight: 600; }
+  .vid-progress-track {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 4px; z-index: 4;
+    background: rgba(255, 255, 255, 0.24); pointer-events: none;
+  }
+  .vid-progress-fill {
+    height: 100%; background: var(--video); border-radius: 0 2px 2px 0;
+    transition: width 0.25s ease;
+  }
   .res-pill, .cc-pill { position: absolute; top: 8px; z-index: 3; padding: 2px 7px; border-radius: 6px; font-size: 10.5px; font-weight: 700; color: #fff; }
   .res-pill { left: 8px; background: rgba(99, 102, 241, 0.88); }
   .cc-pill { right: 8px; background: rgba(15, 23, 42, 0.85); }

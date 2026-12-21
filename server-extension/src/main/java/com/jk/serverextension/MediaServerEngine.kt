@@ -381,10 +381,18 @@ class MediaServerEngine(private val context: Context) {
                                 it.folder.contains(q, ignoreCase = true)
                         }
                     }
+                    val sync = withContext(Dispatchers.IO) { PlayerSyncBridge.getSyncState(context, refresh) }
+                    val arr = JSONArray()
+                    for (v in list) {
+                        val obj = repo.videoToJson(v)
+                        val resumeMs = PlayerSyncBridge.resolveVideoProgress(sync, v.dataPath)
+                        if (resumeMs > 0L) obj.put("resumePositionMs", resumeMs)
+                        arr.put(obj)
+                    }
                     call.respondJson(
                         JSONObject().apply {
                             put("total", list.size)
-                            put("videos", repo.videosToJsonArray(list))
+                            put("videos", arr)
                         }
                     )
                 }
@@ -641,6 +649,14 @@ class MediaServerEngine(private val context: Context) {
                         }
                     }
 
+                    val videoProgressObj = JSONObject()
+                    if (ServerConfig.isVideoEnabled(context) && sync.videoProgressByPath.isNotEmpty()) {
+                        for (v in repo.getVideos(false)) {
+                            val pos = PlayerSyncBridge.resolveVideoProgress(sync, v.dataPath)
+                            if (pos > 0L) videoProgressObj.put(v.id.toString(), pos)
+                        }
+                    }
+
                     call.respondJson(
                         JSONObject().apply {
                             put("synced", sync.available)
@@ -649,6 +665,7 @@ class MediaServerEngine(private val context: Context) {
                             put("mostPlayed", mostPlayedArr)
                             put("lastAdded", lastAddedArr)
                             put("playlists", playlistsArr)
+                            put("videoProgress", videoProgressObj)
                             if (lastSessionObj != null) put("lastPlayed", lastSessionObj)
                         }
                     )
@@ -680,6 +697,34 @@ class MediaServerEngine(private val context: Context) {
                     requireAuth(call) ?: return@post
                     val body = try { call.receiveText() } catch (_: Throwable) { "{}" }
                     val ok = withContext(Dispatchers.IO) { PlayerSyncBridge.savePlaybackSession(context, body) }
+                    call.respondJson(JSONObject().apply { put("ok", ok) })
+                }
+
+                post("/api/v1/sync/video-progress") {
+                    applySecurityHeaders(call)
+                    requireAuth(call) ?: return@post
+                    if (!ServerConfig.isVideoEnabled(context)) {
+                        call.respondJson(JSONObject().apply { put("ok", false) }, HttpStatusCode.Forbidden)
+                        return@post
+                    }
+                    val body = try { call.receiveText() } catch (_: Throwable) { "{}" }
+                    val ok = withContext(Dispatchers.IO) {
+                        val obj = try { JSONObject(body) } catch (_: Throwable) { JSONObject() }
+                        val videoId = obj.optLong("videoId", 0L)
+                        val positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L)
+                        val durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L)
+                        val video = repo.getVideos(false).firstOrNull { it.id == videoId }
+                        if (video != null && video.dataPath.isNotBlank()) {
+                            PlayerSyncBridge.saveVideoProgress(
+                                context = context,
+                                path = video.dataPath,
+                                positionMs = positionMs,
+                                durationMs = if (durationMs > 0L) durationMs else video.durationMs
+                            )
+                        } else {
+                            false
+                        }
+                    }
                     call.respondJson(JSONObject().apply { put("ok", ok) })
                 }
 

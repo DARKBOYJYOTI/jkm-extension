@@ -47,7 +47,8 @@ object PlayerSyncBridge {
         val videoBlacklistedFolders: Set<String> = emptySet(),
         val videoBlacklistedFiles: Set<String> = emptySet(),
         val filterShortAudio: Boolean = true,
-        val disabledExtensionPackages: Set<String> = emptySet()
+        val disabledExtensionPackages: Set<String> = emptySet(),
+        val videoProgressByPath: Map<String, Long> = emptyMap()
     )
 
     @Volatile private var cachedState: PlayerSyncState? = null
@@ -158,6 +159,20 @@ object PlayerSyncBridge {
                 }
             }
 
+            val videoProgressMap = HashMap<String, Long>()
+            root.optJSONObject("videoProgress")?.let { vp ->
+                val keys = vp.keys()
+                while (keys.hasNext()) {
+                    val pathKey = keys.next()
+                    val posMs = vp.optLong(pathKey, 0L)
+                    if (pathKey.isNotBlank() && posMs > 0L) {
+                        videoProgressMap[pathKey] = posMs
+                        val norm = normalizePath(pathKey)
+                        if (norm.isNotBlank()) videoProgressMap[norm] = posMs
+                    }
+                }
+            }
+
             PlayerSyncState(
                 available = true,
                 favoriteIds = favIds,
@@ -172,10 +187,34 @@ object PlayerSyncBridge {
                 videoBlacklistedFolders = jsonArrayToSet(root.optJSONArray("videoBlacklistedFolders")),
                 videoBlacklistedFiles = jsonArrayToSet(root.optJSONArray("videoBlacklistedFiles")),
                 filterShortAudio = root.optBoolean("filterShortAudio", true),
-                disabledExtensionPackages = jsonArrayToSet(root.optJSONArray("disabledExtensionPackages"))
+                disabledExtensionPackages = jsonArrayToSet(root.optJSONArray("disabledExtensionPackages")),
+                videoProgressByPath = videoProgressMap
             )
         } catch (_: Throwable) {
             PlayerSyncState(available = false)
+        }
+    }
+
+    fun resolveVideoProgress(sync: PlayerSyncState, dataPath: String): Long {
+        if (dataPath.isBlank()) return 0L
+        return sync.videoProgressByPath[dataPath]
+            ?: sync.videoProgressByPath[normalizePath(dataPath)]
+            ?: 0L
+    }
+
+    fun saveVideoProgress(context: Context, path: String, positionMs: Long, durationMs: Long): Boolean {
+        if (path.isBlank()) return false
+        return try {
+            val payload = JSONObject().apply {
+                put("path", path)
+                put("positionMs", positionMs.coerceAtLeast(0L))
+                put("durationMs", durationMs.coerceAtLeast(0L))
+            }.toString()
+            val res = context.contentResolver.call(SYNC_URI, "save_video_progress", payload, null)
+            invalidateCache()
+            res?.getBoolean("ok", false) == true
+        } catch (_: Throwable) {
+            false
         }
     }
 
