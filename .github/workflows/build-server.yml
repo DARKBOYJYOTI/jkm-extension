@@ -5,11 +5,19 @@ on:
     branches: [main]
     paths:
       - 'server-extension/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle/**'
       - '.github/workflows/build-server.yml'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v1.2.4 or server-v1.0.0) to publish the signed APKs'
+        required: false
+        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-server:
@@ -74,3 +82,17 @@ jobs:
           path: dist-server/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish Server Extension to GitHub Release
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-server/*.apk --clobber
+          else
+            gh release create "$TAG" dist-server/*.apk \
+              --title "JK Extensions ${TAG}" \
+              --generate-notes
+          fi
