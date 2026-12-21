@@ -674,13 +674,17 @@
     const active = queue[currentIndex];
     if (!active) return;
     lastWebSessionPushAt = Date.now();
-    const remoteTracks = queue.filter((t) => t.isOnline).slice(0, 80).map(trackSyncPayload);
+    const queueSlice = queue.slice(0, 120);
+    const remoteTracks = queueSlice.filter((t) => t.isOnline).slice(0, 80).map(trackSyncPayload);
+    const queueItems = queueSlice.map(trackSyncPayload);
     try {
       await apiFetch('/api/v1/sync/session', {
         method: 'POST',
         body: JSON.stringify({
           trackId: Number(active.id) || 0,
-          playlistIds: queue.slice(0, 120).map((t) => Number(t.id) || 0).filter((n) => n !== 0),
+          activeTrack: trackSyncPayload(active),
+          playlistIds: queueSlice.map((t) => Number(t.id) || 0).filter((n) => n !== 0),
+          queueItems,
           index: currentIndex,
           source: currentSource || 'Web Server',
           remoteTracks
