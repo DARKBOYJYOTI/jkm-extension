@@ -50,6 +50,7 @@ object YouTubeMusicClient {
 
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .dns(CloudflareDohDns)
             .dispatcher(Dispatcher().apply {
                 maxRequests = 32
                 maxRequestsPerHost = 12
@@ -58,10 +59,10 @@ object YouTubeMusicClient {
             // blackholes idle HTTP/2 connections during a 3-minute song).
             .connectionPool(ConnectionPool(5, 25, TimeUnit.SECONDS))
             .pingInterval(20, TimeUnit.SECONDS)
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
-            .callTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -84,9 +85,9 @@ object YouTubeMusicClient {
                 deflate(0.8f)
             }
             install(HttpTimeout) {
-                requestTimeoutMillis = 9_000
-                connectTimeoutMillis = 5_000
-                socketTimeoutMillis = 6_000
+                requestTimeoutMillis = 18_000
+                connectTimeoutMillis = 8_000
+                socketTimeoutMillis = 12_000
             }
             expectSuccess = false
         }
@@ -1128,7 +1129,7 @@ object YouTubeMusicClient {
         )
 
         var stream = runBlocking {
-            withTimeoutOrNull(10_000L) {
+            withTimeoutOrNull(18_000L) {
                 innerTubeExtractor.extract(
                     videoId = videoId,
                     hints = hints,
@@ -1140,7 +1141,7 @@ object YouTubeMusicClient {
             // Evict any stale/blackholed HTTP/2 sockets from the pool and retry once on a fresh TCP socket.
             okHttpClient.connectionPool.evictAll()
             stream = runBlocking {
-                withTimeoutOrNull(10_000L) {
+                withTimeoutOrNull(14_000L) {
                     innerTubeExtractor.extract(
                         videoId = videoId,
                         hints = hints,
