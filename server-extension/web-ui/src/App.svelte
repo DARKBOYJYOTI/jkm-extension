@@ -669,11 +669,40 @@
 
   let lastWebSessionPushAt = 0;
   let lastSyncedSessionKey = '';
+  let lastPosSyncAt = 0;
+  let pendingAudioResumeSec = 0;
+  let audioLoadTimer = null;
 
-  async function syncSessionToDevice() {
+  function scheduleAudioLoading(delayMs = 220) {
+    if (audioLoadTimer) clearTimeout(audioLoadTimer);
+    audioLoadTimer = setTimeout(() => {
+      audioLoadTimer = null;
+      audioLoading = true;
+    }, delayMs);
+  }
+
+  function clearAudioLoading() {
+    if (audioLoadTimer) {
+      clearTimeout(audioLoadTimer);
+      audioLoadTimer = null;
+    }
+    audioLoading = false;
+  }
+
+  async function syncSessionToDevice(explicitPosSec = null) {
     const active = queue[currentIndex];
     if (!active) return;
     lastWebSessionPushAt = Date.now();
+    lastPosSyncAt = lastWebSessionPushAt;
+    const rawSec =
+      explicitPosSec != null
+        ? Number(explicitPosSec)
+        : Number(audioEl?.currentTime || currentTime || 0);
+    const durSec = Number(safeDuration || (active.durationMs || 0) / 1000 || 0);
+    const posMs =
+      durSec > 0 && rawSec >= durSec - 5
+        ? 0
+        : Math.max(0, Math.floor((Number.isFinite(rawSec) ? rawSec : 0) * 1000));
     const queueSlice = queue.slice(0, 120);
     const remoteTracks = queueSlice.filter((t) => t.isOnline).slice(0, 80).map(trackSyncPayload);
     const queueItems = queueSlice.map(trackSyncPayload);
@@ -687,6 +716,7 @@
           queueItems,
           index: currentIndex,
           source: currentSource || 'Web Server',
+          positionMs: posMs,
           remoteTracks
         })
       });
@@ -797,26 +827,37 @@
       if (restoredQueue.length) {
         const remoteUpdatedAt = Number(s.lastPlayed?.updatedAt || 0);
         const remoteTrackId = String(s.lastPlayed?.trackId || restoredQueue[0]?.id || '');
-        const sessionKey = `${remoteTrackId}_${remoteUpdatedAt}`;
+        const remotePosSec = Math.max(0, Number(s.lastPlayed?.positionMs || 0) / 1000);
+        const sessionKey = `${remoteTrackId}_${remoteUpdatedAt}_${Math.floor(remotePosSec)}`;
         const isInitialRestore = !sessionRestoredOnce && !currentTrack;
         const isNewerFromPhone =
           remoteUpdatedAt > lastWebSessionPushAt + 1500 &&
           sessionKey !== lastSyncedSessionKey &&
-          !isPlaying &&
-          String(currentTrack?.id || '') !== remoteTrackId;
+          !isPlaying;
 
         if (isInitialRestore || isNewerFromPhone) {
           sessionRestoredOnce = true;
           lastSyncedSessionKey = sessionKey;
+          const sameTrack = String(currentTrack?.id || '') === remoteTrackId;
           queue = restoredQueue;
           currentIndex = Math.max(0, Math.min(s.lastPlayed.index || 0, queue.length - 1));
           currentSource = s.lastPlayed.source || 'Last Played';
           const tr = queue[currentIndex];
           if (tr && audioEl) {
-            duration = (tr.durationMs || 0) / 1000;
-            currentTime = 0;
-            audioEl.src = mediaUrl(tr.streamUrl);
-            audioEl.volume = muted ? 0 : volume;
+            const trDur = (tr.durationMs || 0) / 1000;
+            const safeResume = trDur > 0 && remotePosSec >= trDur - 5 ? 0 : remotePosSec;
+            duration = trDur;
+            currentTime = safeResume;
+            pendingAudioResumeSec = safeResume;
+            if (!sameTrack || !audioEl.src) {
+              audioEl.src = mediaUrl(tr.streamUrl);
+              audioEl.volume = muted ? 0 : volume;
+            } else if (audioEl.readyState >= 1 && Math.abs((audioEl.currentTime || 0) - safeResume) > 1.5) {
+              try {
+                audioEl.currentTime = safeResume;
+                pendingAudioResumeSec = 0;
+              } catch {}
+            }
           }
         }
       }
@@ -1009,16 +1050,18 @@
   function startCurrentTrack() {
     const tr = queue[currentIndex];
     if (!tr || !audioEl) return;
+    clearAudioLoading();
     audioLoading = true;
+    pendingAudioResumeSec = 0;
     currentTime = 0;
     duration = (tr.durationMs || 0) / 1000;
     audioEl.src = mediaUrl(tr.streamUrl);
     audioEl.volume = muted ? 0 : volume;
     audioEl.play().catch(() => {
-      audioLoading = false;
+      clearAudioLoading();
     });
     syncPlayToDevice(tr);
-    syncSessionToDevice();
+    syncSessionToDevice(0);
     updateMediaSession(tr);
     if (tr.isOnline && queue.length - currentIndex <= 2) {
       maybePopulateOnlineRadio(tr);
@@ -1050,16 +1093,30 @@
         startCurrentTrack();
         return;
       }
-      audioLoading = audioEl.readyState < 3;
-      audioEl.play().catch(() => (audioLoading = false));
+      if (pendingAudioResumeSec > 0 && audioEl.readyState >= 1) {
+        try {
+          audioEl.currentTime = pendingAudioResumeSec;
+          pendingAudioResumeSec = 0;
+        } catch {}
+      }
+      if (audioEl.readyState < 3) scheduleAudioLoading(180);
+      audioEl.play().catch(() => clearAudioLoading());
     } else {
       audioEl.pause();
     }
   }
 
   function seekAudio(sec) {
-    if (audioEl) audioEl.currentTime = sec;
+    pendingAudioResumeSec = 0;
+    if (audioEl) {
+      if (audioEl.readyState >= 1) {
+        audioEl.currentTime = sec;
+      } else {
+        pendingAudioResumeSec = sec;
+      }
+    }
     currentTime = sec;
+    if (currentTrack) syncSessionToDevice(sec);
   }
 
   function nextTrack() {
@@ -1190,6 +1247,7 @@
 
   onDestroy(() => {
     clearTimeout(searchTimer);
+    clearAudioLoading();
     if (liveSyncTimer) clearInterval(liveSyncTimer);
     if (barVolTimer) clearTimeout(barVolTimer);
     if (progressRafId) cancelAnimationFrame(progressRafId);
@@ -1201,26 +1259,45 @@
 <!-- Hidden persistent HTML5 Audio element -->
 <audio
   bind:this={audioEl}
-  onloadstart={() => { if (currentTrack) audioLoading = true; }}
-  onwaiting={() => (audioLoading = true)}
-  oncanplay={() => (audioLoading = false)}
+  onloadstart={() => { if (currentTrack && !audioEl?.paused) scheduleAudioLoading(180); }}
+  onwaiting={() => { if (currentTrack) scheduleAudioLoading(220); }}
+  oncanplay={clearAudioLoading}
+  onseeked={() => {
+    if (audioEl && audioEl.readyState >= 3) clearAudioLoading();
+  }}
   onplaying={() => {
     isPlaying = true;
-    audioLoading = false;
+    clearAudioLoading();
   }}
   onplay={() => (isPlaying = true)}
   onpause={() => {
     isPlaying = false;
-    audioLoading = false;
+    clearAudioLoading();
+    if (currentTrack && audioEl && !audioEl.ended) {
+      syncSessionToDevice(audioEl.currentTime || currentTime || 0);
+    }
   }}
   onerror={() => {
     isPlaying = false;
-    audioLoading = false;
+    clearAudioLoading();
   }}
-  ontimeupdate={() => (currentTime = audioEl?.currentTime || 0)}
+  ontimeupdate={() => {
+    const t = audioEl?.currentTime || 0;
+    currentTime = t;
+    if (isPlaying && currentTrack && t > 1 && Date.now() - lastPosSyncAt >= 5000) {
+      syncSessionToDevice(t);
+    }
+  }}
   onloadedmetadata={() => {
     const d = audioEl?.duration;
     if (Number.isFinite(d) && d > 0) duration = d;
+    if (pendingAudioResumeSec > 0 && audioEl) {
+      try {
+        audioEl.currentTime = pendingAudioResumeSec;
+        currentTime = pendingAudioResumeSec;
+      } catch {}
+      pendingAudioResumeSec = 0;
+    }
   }}
   onended={nextTrack}
 ></audio>
@@ -2958,7 +3035,6 @@
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 55; height: 82px;
     padding: 0 22px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 20px;
     background: var(--bg-player); border-top: 1px solid var(--border); backdrop-filter: blur(24px);
-    transition: opacity 0.2s ease, filter 0.2s ease;
   }
   .ytm-bar-art-wrap {
     position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: -1;
@@ -2967,7 +3043,19 @@
     position: absolute; inset: -30%; background-size: cover; background-position: center;
     filter: blur(44px) saturate(1.55); opacity: 0.22;
   }
-  .ytm-bar.is-loading { filter: saturate(0.25); opacity: 0.72; }
+  .ytm-bar-left, .ytm-bar-center, .ytm-bar-right {
+    transition: opacity 0.18s ease, filter 0.18s ease;
+  }
+  .ytm-bar.is-loading .ytm-bar-left,
+  .ytm-bar.is-loading .ytm-bar-center,
+  .ytm-bar.is-loading .ytm-bar-right {
+    filter: grayscale(0.85);
+    opacity: 0.56;
+  }
+  .ytm-bar.is-loading .ytm-bar-art-bg {
+    filter: blur(44px) grayscale(0.9);
+    opacity: 0.12;
+  }
   .bar-vol-toast {
     position: absolute; right: 26px; bottom: 92px; padding: 6px 13px; border-radius: 99px;
     background: #181a24; border: 1px solid rgba(255, 255, 255, 0.14); color: #fff;

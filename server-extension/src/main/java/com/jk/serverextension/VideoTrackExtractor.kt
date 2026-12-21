@@ -10,6 +10,7 @@ import android.net.Uri
 import com.antonkarpenko.ffmpegkit.FFmpegKit
 import com.antonkarpenko.ffmpegkit.FFmpegKitConfig
 import com.antonkarpenko.ffmpegkit.FFmpegSession
+import com.antonkarpenko.ffmpegkit.FFprobeKit
 import com.antonkarpenko.ffmpegkit.ReturnCode
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,6 +48,28 @@ object VideoTrackExtractor {
         "text/x-ass",
         "application/ttml+xml"
     )
+
+    private val BITMAP_SUBTITLE_CODECS = setOf(
+        "hdmv_pgs_subtitle",
+        "pgssub",
+        "dvd_subtitle",
+        "dvdsub",
+        "dvb_subtitle",
+        "dvbsub",
+        "xsub"
+    )
+
+    private fun resolveFfmpegInputPath(context: Context, contentUri: Uri, dataPath: String): String? {
+        return try {
+            if (dataPath.isNotBlank() && File(dataPath).canRead()) {
+                dataPath
+            } else {
+                FFmpegKitConfig.getSafParameterForRead(context, contentUri)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     data class ExtractedAudioResult(
         val file: File,
@@ -262,7 +285,51 @@ object VideoTrackExtractor {
             )
         }
 
-        // 2. Embedded tracks via MediaExtractor
+        // 1b. Embedded text subtitles via FFprobeKit (reliably detects MKV/MP4 SRT, ASS/SSA, VTT, mov_text)
+        var ffprobeFoundSubs = false
+        val ffInput = resolveFfmpegInputPath(context, contentUri, dataPath)
+        if (!ffInput.isNullOrBlank()) {
+            try {
+                val probe = FFprobeKit.executeWithArguments(
+                    arrayOf("-v", "quiet", "-print_format", "json", "-show_streams", "-select_streams", "s", ffInput)
+                )
+                if (ReturnCode.isSuccess(probe.returnCode) && !probe.output.isNullOrBlank()) {
+                    val root = JSONObject(probe.output)
+                    val streams = root.optJSONArray("streams")
+                    if (streams != null) {
+                        for (sIdx in 0 until streams.length()) {
+                            val st = streams.optJSONObject(sIdx) ?: continue
+                            val codec = st.optString("codec_name", "").lowercase(Locale.ROOT)
+                            if (codec in BITMAP_SUBTITLE_CODECS) continue
+                            val tags = st.optJSONObject("tags")
+                            val rawLang = tags?.optString("language", "")?.trim().orEmpty()
+                            val rawTitle = tags?.optString("title", "")?.trim().orEmpty()
+                            val langDisplay = formatLanguageLabel(rawLang)
+                            val label = when {
+                                rawTitle.isNotEmpty() && langDisplay.isNotEmpty() &&
+                                    !rawTitle.contains(langDisplay, ignoreCase = true) -> "$langDisplay — $rawTitle"
+                                rawTitle.isNotEmpty() -> rawTitle
+                                langDisplay.isNotEmpty() -> "$langDisplay (Embedded)"
+                                else -> "Subtitle ${sIdx + 1} (Embedded)"
+                            }
+                            subArr.put(
+                                JSONObject().apply {
+                                    put("id", "ffsub_$sIdx")
+                                    put("trackIndex", sIdx)
+                                    put("label", label)
+                                    put("language", rawLang.ifBlank { "und" })
+                                    put("source", "embedded")
+                                    put("url", "/api/v1/subtitles/video/$videoId?ffsub=$sIdx")
+                                }
+                            )
+                            ffprobeFoundSubs = true
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        // 2. Embedded tracks via MediaExtractor (Audio tracks + fallback subtitle discovery)
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(context, contentUri, null)
@@ -319,7 +386,7 @@ object VideoTrackExtractor {
                             put("streamUrl", "/api/v1/stream/video/$videoId/audio/$i")
                         }
                     )
-                } else if (mime in SUBTITLE_MIMES || mime.startsWith("text/")) {
+                } else if (!ffprobeFoundSubs && (mime in SUBTITLE_MIMES || mime.startsWith("text/"))) {
                     subOrder++
                     val label = if (langDisplay.isNotEmpty()) {
                         "$langDisplay (Embedded)"
@@ -363,6 +430,52 @@ object VideoTrackExtractor {
                         f.nameWithoutExtension.startsWith("$base.", true))
             }
             .sortedBy { it.name.lowercase(Locale.ROOT) }
+    }
+
+    fun extractEmbeddedSubtitleWebVttByFfmpeg(
+        context: Context,
+        videoId: Long,
+        contentUri: Uri,
+        dataPath: String,
+        subOrder: Int
+    ): String? {
+        if (subOrder < 0) return null
+        val cacheDir = File(context.cacheDir, "jk_server_subs").apply { mkdirs() }
+        val cacheFile = File(cacheDir, "v_${videoId}_ffsub_${subOrder}.vtt")
+        if (cacheFile.exists() && cacheFile.length() > 8) {
+            return try { cacheFile.readText(Charsets.UTF_8) } catch (_: Throwable) { null }
+        }
+
+        val inputPath = resolveFfmpegInputPath(context, contentUri, dataPath) ?: return null
+        val tmpFile = File(cacheDir, "v_${videoId}_ffsub_${subOrder}_${System.nanoTime()}.vtt")
+        return try {
+            val args = arrayOf(
+                "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", inputPath,
+                "-vn", "-an",
+                "-map", "0:s:$subOrder",
+                "-f", "webvtt",
+                tmpFile.absolutePath
+            )
+            val session = FFmpegKit.executeWithArguments(args)
+            if (ReturnCode.isSuccess(session.returnCode) && tmpFile.exists() && tmpFile.length() > 8) {
+                val text = tmpFile.readText(Charsets.UTF_8)
+                try {
+                    if (cacheFile.exists()) cacheFile.delete()
+                    if (!tmpFile.renameTo(cacheFile)) {
+                        cacheFile.writeText(text, Charsets.UTF_8)
+                        tmpFile.delete()
+                    }
+                } catch (_: Throwable) {}
+                text
+            } else {
+                try { tmpFile.delete() } catch (_: Throwable) {}
+                null
+            }
+        } catch (_: Throwable) {
+            try { tmpFile.delete() } catch (_: Throwable) {}
+            null
+        }
     }
 
     fun extractEmbeddedSubtitleWebVtt(

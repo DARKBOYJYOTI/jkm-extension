@@ -30,6 +30,7 @@ object PlayerSyncBridge {
         val index: Int,
         val source: String,
         val remoteTracks: Map<Long, JSONObject>,
+        val positionMs: Long = 0L,
         val updatedAt: Long = 0L
     )
 
@@ -154,6 +155,7 @@ object PlayerSyncBridge {
                         index = s.optInt("index", 0),
                         source = s.optString("source", "All Songs"),
                         remoteTracks = remMap,
+                        positionMs = s.optLong("positionMs", 0L).coerceAtLeast(0L),
                         updatedAt = s.optLong("updatedAt", 0L)
                     )
                 }

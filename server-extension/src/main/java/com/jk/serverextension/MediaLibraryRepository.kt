@@ -338,9 +338,19 @@ class MediaLibraryRepository(private val context: Context) {
     fun getVideoSubtitleWebVtt(
         videoId: Long,
         extIndex: Int? = null,
-        embeddedTrackIndex: Int? = null
+        embeddedTrackIndex: Int? = null,
+        ffmpegSubIndex: Int? = null
     ): String? {
         val video = findVideo(videoId) ?: return null
+        if (ffmpegSubIndex != null) {
+            return VideoTrackExtractor.extractEmbeddedSubtitleWebVttByFfmpeg(
+                context,
+                videoId,
+                video.contentUri,
+                video.dataPath,
+                ffmpegSubIndex
+            )
+        }
         if (embeddedTrackIndex != null) {
             return VideoTrackExtractor.extractEmbeddedSubtitleWebVtt(
                 context,

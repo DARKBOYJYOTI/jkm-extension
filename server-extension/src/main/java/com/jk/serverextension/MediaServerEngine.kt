@@ -643,6 +643,7 @@ class MediaServerEngine(private val context: Context) {
                                 put("trackId", s.trackId)
                                 put("index", s.index.coerceIn(0, (qArr.length() - 1).coerceAtLeast(0)))
                                 put("source", s.source)
+                                put("positionMs", s.positionMs)
                                 put("updatedAt", s.updatedAt)
                                 put("queue", qArr)
                             }
@@ -806,7 +807,8 @@ class MediaServerEngine(private val context: Context) {
                     val id = call.parameters["id"]?.toLongOrNull() ?: return@get call.respondText("Bad ID", status = HttpStatusCode.BadRequest)
                     val extIdx = call.request.queryParameters["ext"]?.toIntOrNull()
                     val embIdx = call.request.queryParameters["embedded"]?.toIntOrNull()
-                    val vtt = withContext(Dispatchers.IO) { repo.getVideoSubtitleWebVtt(id, extIdx, embIdx) }
+                    val ffSubIdx = call.request.queryParameters["ffsub"]?.toIntOrNull()
+                    val vtt = withContext(Dispatchers.IO) { repo.getVideoSubtitleWebVtt(id, extIdx, embIdx, ffSubIdx) }
                     if (vtt == null) {
                         call.respondText("Not Found", status = HttpStatusCode.NotFound)
                     } else {

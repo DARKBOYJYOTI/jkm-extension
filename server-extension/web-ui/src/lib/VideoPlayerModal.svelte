@@ -234,16 +234,104 @@
     switchToRemux(track.index, resumeAt);
   }
 
+  let subtitleCues = $state([]);
+  let subtitleLoading = $state(false);
+  let subFetchController = null;
+
+  const activeSubtitleLines = $derived.by(() => {
+    if (activeSubtitleId === 'off' || !subtitleCues.length) return [];
+    const t = currentTime;
+    const out = [];
+    for (let i = 0; i < subtitleCues.length; i++) {
+      const c = subtitleCues[i];
+      if (t >= c.start && t <= c.end) out.push(c.text);
+    }
+    return out;
+  });
+
+  function parseVttTime(str) {
+    const clean = str.trim().replace(',', '.');
+    const parts = clean.split(':');
+    if (parts.length === 3) {
+      return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+    }
+    if (parts.length === 2) {
+      return Number(parts[0]) * 60 + Number(parts[1]);
+    }
+    return NaN;
+  }
+
+  function parseWebVtt(raw) {
+    if (!raw || typeof raw !== 'string') return [];
+    const text = raw.replace(/\uFEFF/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const blocks = text.split(/\n{2,}/);
+    const cues = [];
+    for (const block of blocks) {
+      const lines = block.split('\n').map((l) => l.trimEnd()).filter((l) => l.length > 0);
+      if (!lines.length) continue;
+      if (lines[0].startsWith('WEBVTT') || lines[0].startsWith('NOTE') || lines[0].startsWith('STYLE')) continue;
+      const arrowIdx = lines.findIndex((l) => l.includes('-->'));
+      if (arrowIdx < 0) continue;
+      const timing = lines[arrowIdx].split('-->');
+      if (timing.length < 2) continue;
+      const start = parseVttTime(timing[0]);
+      const end = parseVttTime(timing[1].trim().split(/\s+/)[0]);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      const cueText = lines
+        .slice(arrowIdx + 1)
+        .join('\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/\{\\[^}]+\}/g, '')
+        .trim();
+      if (cueText) cues.push({ start, end, text: cueText });
+    }
+    return cues;
+  }
+
+  async function loadSubtitleCues(track) {
+    if (subFetchController) {
+      try { subFetchController.abort(); } catch {}
+      subFetchController = null;
+    }
+    if (!track || !track.url) {
+      subtitleCues = [];
+      subtitleLoading = false;
+      return;
+    }
+    const ctrl = new AbortController();
+    subFetchController = ctrl;
+    subtitleLoading = true;
+    subtitleCues = [];
+    try {
+      const res = await fetch(mediaUrl(track.url), {
+        credentials: 'same-origin',
+        signal: ctrl.signal
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const raw = await res.text();
+      if (subFetchController === ctrl) {
+        subtitleCues = parseWebVtt(raw);
+      }
+    } catch (e) {
+      if (e?.name !== 'AbortError' && subFetchController === ctrl) {
+        subtitleCues = [];
+      }
+    } finally {
+      if (subFetchController === ctrl) {
+        subtitleLoading = false;
+      }
+    }
+  }
+
   function selectSubtitleTrack(subId) {
     activeSubtitleId = subId;
     activeMenu = null;
-    setTimeout(() => {
-      if (videoEl?.textTracks?.length) {
-        for (let i = 0; i < videoEl.textTracks.length; i++) {
-          videoEl.textTracks[i].mode = subId === 'off' ? 'disabled' : 'showing';
-        }
-      }
-    }, 60);
+    if (subId === 'off') {
+      loadSubtitleCues(null);
+    } else {
+      const tr = subtitleTracks.find((s) => s.id === subId) || null;
+      loadSubtitleCues(tr);
+    }
     scheduleHideHud();
   }
 
@@ -442,7 +530,10 @@
 
       if (subtitleTracks.length > 0) {
         const extSub = subtitleTracks.find((s) => s.source === 'external');
-        if (extSub) activeSubtitleId = extSub.id;
+        if (extSub) {
+          activeSubtitleId = extSub.id;
+          loadSubtitleCues(extSub);
+        }
       }
 
       if (audioTracks.length > 0) {
@@ -468,6 +559,10 @@
 
   onDestroy(() => {
     pushVideoProgress(true);
+    if (subFetchController) {
+      try { subFetchController.abort(); } catch {}
+      subFetchController = null;
+    }
     clearHideTimer();
     clearBufferDebounce();
     if (remuxSeekTimer) clearTimeout(remuxSeekTimer);
@@ -562,18 +657,16 @@
       playbackError =
         'Browser cannot decode this video codec natively. Use "Copy Stream URL" to open directly in VLC / MPV.';
     }}
-  >
-    {#if activeSubtitleTrack}
-      {#key activeSubtitleTrack.id}
-        <track
-          kind="subtitles"
-          label={activeSubtitleTrack.label}
-          src={mediaUrl(activeSubtitleTrack.url)}
-          default
-        />
-      {/key}
-    {/if}
-  </video>
+  ></video>
+
+  <!-- Custom Cinema Subtitle Overlay (works identically in Direct & Live fMP4 Remux modes!) -->
+  {#if activeSubtitleId !== 'off' && activeSubtitleLines.length > 0}
+    <div class="vp-sub-overlay" class:hud-open={showHud} aria-live="polite">
+      {#each activeSubtitleLines as line, idx (idx)}
+        <div class="vp-sub-line">{line}</div>
+      {/each}
+    </div>
+  {/if}
 
   <!-- Center Play/Pause Visual Feedback Icon -->
   {#if centerIcon && !isBuffering && !playbackError}
@@ -1132,10 +1225,41 @@
   .vp-chip:hover { background: rgba(255, 255, 255, 0.24); }
   .vp-chip.active { background: #6366f1; color: #fff; }
 
+  .vp-sub-overlay {
+    position: absolute;
+    left: 50%;
+    bottom: 34px;
+    transform: translateX(-50%);
+    z-index: 6;
+    max-width: min(86vw, 860px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    pointer-events: none;
+    text-align: center;
+    transition: bottom 0.2s ease;
+  }
+  .vp-sub-overlay.hud-open {
+    bottom: 112px;
+  }
+  .vp-sub-line {
+    padding: 5px 14px;
+    border-radius: 7px;
+    background: rgba(0, 0, 0, 0.74);
+    color: #fff;
+    font-size: clamp(15px, 2.2vw, 22px);
+    font-weight: 600;
+    line-height: 1.38;
+    white-space: pre-line;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+  }
+
   @media (max-width: 680px) {
     .vp-top { padding: 14px 14px 36px; }
     .vp-bottom { padding: 36px 14px 14px; }
     .vp-vol, .hide-sm { display: none; }
     .vp-popover { right: 14px; bottom: 88px; }
+    .vp-sub-overlay.hud-open { bottom: 96px; }
   }
 </style>
