@@ -189,8 +189,9 @@ class JkmExtensionProvider : ContentProvider() {
                     result.putString("error", "Missing track identifier")
                     return result
                 }
+                val forceRefresh = extras?.getBoolean("force_refresh", false) == true
                 try {
-                    val resolved = YouTubeMusicClient.resolveAudioStream(trackId)
+                    val resolved = YouTubeMusicClient.resolveAudioStream(trackId, forceRefresh)
                     if (resolved != null) {
                         result.putString("stream_url", resolved.streamUrl)
                         resolved.fallbackUrl?.let { result.putString("fallback_url", it) }

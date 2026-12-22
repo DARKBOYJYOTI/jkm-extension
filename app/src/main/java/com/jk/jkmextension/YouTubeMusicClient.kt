@@ -48,9 +48,32 @@ object YouTubeMusicClient {
 
     private val warmupExecutor = Executors.newSingleThreadExecutor()
 
+    /**
+     * Zero-overhead IPv4-first system DNS: preserves Android's native DNS cache and local ISP
+     * Google Global Cache (GGC) routing while preventing Airtel 5G IPv6-vs-IPv4 HTTP 403 errors.
+     */
+    private val ipv4FirstDns = object : okhttp3.Dns {
+        override fun lookup(hostname: String): List<java.net.InetAddress> {
+            return okhttp3.Dns.SYSTEM.lookup(hostname).sortedBy { addr ->
+                if (addr is java.net.Inet4Address) 0 else 1
+            }
+        }
+    }
+
+    private data class CachedAudio(
+        val resolved: ResolvedAudio,
+        val cachedAtMs: Long,
+        val expiresAtMs: Long
+    )
+
+    private const val STREAM_CACHE_MAX_SIZE = 48
+    private const val STREAM_CACHE_TTL_MS = 20 * 60 * 1000L
+    private const val STREAM_EXPIRE_SAFETY_MARGIN_MS = 5 * 60 * 1000L
+    private val streamCache = java.util.concurrent.ConcurrentHashMap<String, CachedAudio>()
+
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .dns(CloudflareDohDns)
+            .dns(ipv4FirstDns)
             .dispatcher(Dispatcher().apply {
                 maxRequests = 32
                 maxRequestsPerHost = 12
@@ -1114,18 +1137,41 @@ object YouTubeMusicClient {
         } ?: emptyList()
     }
 
+    private fun computeStreamExpiryMs(streamUrl: String, nowMs: Long): Long {
+        val defaultExpiry = nowMs + STREAM_CACHE_TTL_MS
+        val expireSec = Regex("[?&]expire=(\\d+)").find(streamUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?: return defaultExpiry
+        val urlExpiryMs = expireSec * 1000L - STREAM_EXPIRE_SAFETY_MARGIN_MS
+        return minOf(defaultExpiry, urlExpiryMs).coerceAtLeast(nowMs + 60_000L)
+    }
+
     /**
      * Resolves an audio stream using Metrolist's InnerTubeX engine (multi-client fallback catalog,
      * QuackJS signature/n-parameter deciphering, live stream validation, and IOS_PRODUCER support
      * for Made-for-Kids and restricted tracks).
      */
-    fun resolveAudioStream(trackUrlOrId: String): ResolvedAudio? {
+    fun resolveAudioStream(trackUrlOrId: String, forceRefresh: Boolean = false): ResolvedAudio? {
         val videoId = extractVideoId(trackUrlOrId) ?: return null
+        val nowMs = System.currentTimeMillis()
+        if (forceRefresh) {
+            streamCache.remove(videoId)
+            okHttpClient.connectionPool.evictAll()
+        } else {
+            streamCache[videoId]?.let { cached ->
+                if (nowMs < cached.expiresAtMs) {
+                    return cached.resolved
+                } else {
+                    streamCache.remove(videoId)
+                }
+            }
+        }
+
         val hints = ContentHints(wantVideo = false).withStreamCapabilities(
             allowHls = true,
             allowSabr = false,
             allowBoundedRange = false,
-            allowProgressive = true
+            allowProgressive = true,
+            allowWebmVideo = true
         )
 
         var stream = runBlocking {
@@ -1173,7 +1219,7 @@ object YouTubeMusicClient {
             ?.let { upgradeThumbnailUrl(it) }
             ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
 
-        return ResolvedAudio(
+        val resolved = ResolvedAudio(
             streamUrl = primaryUrl,
             fallbackUrl = null,
             userAgent = userAgent,
@@ -1182,5 +1228,16 @@ object YouTubeMusicClient {
             title = meta?.title?.trim().orEmpty(),
             artist = meta?.author?.trim().orEmpty()
         )
+        if (streamCache.size >= STREAM_CACHE_MAX_SIZE) {
+            val oldestKey = streamCache.entries.minByOrNull { it.value.cachedAtMs }?.key
+            if (oldestKey != null) streamCache.remove(oldestKey)
+        }
+        val cacheNow = System.currentTimeMillis()
+        streamCache[videoId] = CachedAudio(
+            resolved = resolved,
+            cachedAtMs = cacheNow,
+            expiresAtMs = computeStreamExpiryMs(primaryUrl, cacheNow)
+        )
+        return resolved
     }
 }
