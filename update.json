@@ -1,6 +1,6 @@
 {
-  "version": "1.2.4",
-  "versionCode": 7,
-  "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/download/v1.2.4/jkm-extension-v1.2.4.apk",
-  "changelog": "IPv4-first Cloudflare DNS-over-HTTPS (DoH) resolver and cellular-safe timeouts for reliable 5G playback."
+  "version": "1.2.5",
+  "versionCode": 8,
+  "apkUrl": "https://github.com/DARKBOYJYOTI/jkm-extension/releases/download/v1.2.5/jkm-extension-v1.2.5.apk",
+  "changelog": "Upgraded InnerTubeX to v0.14.0, replaced DoH with zero-overhead IPv4-first system DNS, and added 20-minute stream URL cache."
 }
